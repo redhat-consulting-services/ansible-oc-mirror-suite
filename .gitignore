@@ -4,3 +4,6 @@ __pycache__/
 .DS_Store
 .*.swp
 *.swp
+
+# Ansible local cache (created by ansible-playbook / ansible-lint runs)
+.ansible/
