@@ -79,16 +79,12 @@ vm_name: ocp-mirror-01
 vm_size: Standard_D8s_v5
 # RHEL on Azure → azureuser; RHEL on AWS → ec2-user.
 vm_admin_user: "{{ 'ec2-user' if cloud_provider == 'aws' else 'azureuser' }}"
-# Admin-user public keys, as strings (the *.pub contents), so the play runs the
-# same from any machine. configure.yml makes this list the admin user's whole
-# authorized_keys (exclusive): add a key here and re-run configure to grant
-# access, remove it to revoke. The FIRST key is also baked into the VM at
+# Admin-user public keys live in vault.yml (vault_admin_ssh_public_keys), next
+# to the download user's — one place for everyone's keys. The list is the admin
+# user's whole authorized_keys (exclusive): add a key and re-run configure to
+# grant access, remove it to revoke. The FIRST key is also baked into the VM at
 # creation (Azure osProfile / AWS key pair); keep it first.
-# Partner (download user) keys go in vault: vault_download_ssh_public_keys.
-vm_ssh_public_keys:
-  # Replace with your key; the placeholder fails the format check on purpose.
-  - "<ssh-ed25519 AAAA... you@laptop>"
-  # - "ssh-ed25519 AAAA... colleague@laptop"
+vm_ssh_public_keys: "{{ vault_admin_ssh_public_keys | default([]) }}"
 # Private key Ansible uses to reach the VM. Empty: ssh's own choice (agent,
 # ~/.ssh/id_*), which suits anyone whose key is in the list above.
 vm_ssh_private_key_path: ""

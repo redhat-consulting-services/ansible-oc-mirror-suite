@@ -160,11 +160,12 @@ ssh download@<public-ip>
 # archives under /mirror/oc-mirror/  (group fileservice)
 ```
 
-Admin keys are strings in `main.yml`, not file paths, so the play behaves the
-same from any machine:
+Admin keys go in the vault too, as strings, not file paths, so the play
+behaves the same from any machine:
 
 ```yaml
-vm_ssh_public_keys:
+# inventory/group_vars/all/vault.yml
+vault_admin_ssh_public_keys:
   - "ssh-ed25519 AAAA... you@laptop"          # first: baked into the VM at creation
   - "ssh-ed25519 AAAA... colleague@laptop"
 ```
@@ -798,7 +799,8 @@ ansible-playbook playbooks/destroy.yml \
   host, so the NSG/SG defaults to `0.0.0.0/0`. Mitigation is key-only SSH
   (password auth disabled, `AllowUsers` locked to the admin user and
   `download`), fail2ban on sshd (soft defaults — agents offer many keys and
-  each counts as a failure), and firewalld. Partner keys go in
+  each counts as a failure), and firewalld. All keys live in the vault:
+  operators in `vault_admin_ssh_public_keys`, partners in
   `vault_download_ssh_public_keys`. Tune `ssh_max_auth_tries` /
   `fail2ban_sshd_*` in `inventory/group_vars/all/main.yml`.
 - **One data disk, three redirects.** oc-mirror's per-ISC caches

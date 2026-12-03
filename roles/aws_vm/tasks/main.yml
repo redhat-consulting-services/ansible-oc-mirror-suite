@@ -22,8 +22,8 @@
       - vm_ssh_public_keys | default([]) | length > 0
       - vm_ssh_public_keys | reject('match', '^(ssh-|ecdsa-|sk-)[^ ]+ [A-Za-z0-9+/=]+') | list | length == 0
     fail_msg: >-
-      vm_ssh_public_keys in main.yml must list at least one public key, each the
-      full *.pub contents as a string ("ssh-ed25519 AAAA... user@host"), not a path.
+      vault_admin_ssh_public_keys in vault.yml must list at least one public key,
+      each the full *.pub contents as a string ("ssh-ed25519 AAAA... user@host"), not a path.
     quiet: true
 
 - name: Availability zones in {{ aws_region }}
@@ -93,7 +93,7 @@
     tags: "{{ aws_tags | combine({'Name': aws_stack_name ~ '-ssh', 'ocp-mirror-stack': aws_stack_name}) }}"
   register: _aws_sg
 
-- name: EC2 key pair from the first vm_ssh_public_keys entry
+- name: EC2 key pair from the first admin public key
   amazon.aws.ec2_key:
     region: "{{ aws_region }}"
     name: "{{ vm_name }}"

@@ -47,6 +47,15 @@ vault_azure_client_id: "<app-client-id>"
 vault_azure_secret: "<client-secret>"
 vault_azure_tenant: "<tenant-id-or-domain>"
 
+# SSH public keys for the admin user (azureuser on Azure, ec2-user on AWS) —
+# the operators who run the playbooks. REQUIRED. Becomes the admin user's whole
+# authorized_keys (exclusive): add a key and re-run configure to grant access,
+# remove it to revoke. The FIRST key is baked into the VM at creation; keep it
+# first. One OpenSSH public key string per entry (the *.pub contents).
+vault_admin_ssh_public_keys:
+  - "ssh-ed25519 AAAA... you@laptop"
+  # - "ssh-ed25519 AAAA... colleague@laptop"
+
 # SSH public keys for the shared download user (download / fileservice).
 # Partners: ssh download@<public-ip> then rsync/scp under /mirror/oc-mirror/.
 # REQUIRED — configure fails if this list is missing/empty. One OpenSSH
