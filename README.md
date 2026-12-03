@@ -850,4 +850,5 @@ ansible-playbook playbooks/destroy.yml \
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Copyright 2026 Red Hat Consulting Services. Licensed under the Apache License 2.0;
+see [LICENSE](LICENSE) and [NOTICE](NOTICE).
