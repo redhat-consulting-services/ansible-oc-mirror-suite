@@ -16,6 +16,16 @@
       or a /32 to lock SSH to one network).
     quiet: true
 
+- name: Admin SSH public keys must be OpenSSH key strings
+  ansible.builtin.assert:
+    that:
+      - vm_ssh_public_keys | default([]) | length > 0
+      - vm_ssh_public_keys | reject('match', '^(ssh-|ecdsa-|sk-)[^ ]+ [A-Za-z0-9+/=]+') | list | length == 0
+    fail_msg: >-
+      vm_ssh_public_keys in main.yml must list at least one public key, each the
+      full *.pub contents as a string ("ssh-ed25519 AAAA... user@host"), not a path.
+    quiet: true
+
 - name: Availability zones in {{ aws_region }}
   amazon.aws.aws_az_info:
     region: "{{ aws_region }}"
@@ -83,11 +93,11 @@
     tags: "{{ aws_tags | combine({'Name': aws_stack_name ~ '-ssh', 'ocp-mirror-stack': aws_stack_name}) }}"
   register: _aws_sg
 
-- name: EC2 key pair from local public key
+- name: EC2 key pair from the first vm_ssh_public_keys entry
   amazon.aws.ec2_key:
     region: "{{ aws_region }}"
     name: "{{ vm_name }}"
-    key_material: "{{ lookup('file', vm_ssh_public_key_path | expanduser) }}"
+    key_material: "{{ vm_ssh_public_keys | first | trim }}"
   register: _aws_key
 
 - name: Latest RHEL 9 AMI

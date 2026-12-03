@@ -12,6 +12,9 @@
 #     -e aws_delete_vpc=true
 - name: Destroy mirror environment
   hosts: localhost
+  # Azure credentials from vault (azure_auth in main.yml); ignored on AWS.
+  module_defaults:
+    group/azure.azcollection.all: "{{ azure_auth }}"
   gather_facts: false
   tasks:
     - name: Cloud provider must be azure or aws

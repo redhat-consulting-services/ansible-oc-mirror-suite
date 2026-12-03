@@ -89,12 +89,22 @@ mirror runs use tmux on the VM (`brew install tmux` if needed).
 
 ### Azure subscription (`cloud_provider: azure`)
 
+The playbooks authenticate with a service principal stored in the vault
+(`vault_azure_subscription_id`, `vault_azure_client_id`, `vault_azure_secret`,
+`vault_azure_tenant`, see `vault.yml.example`). Every playbook passes it to the
+Azure modules (`azure_auth` in `main.yml`, applied as `module_defaults`), so
+anyone with the repo and the vault password can run them. No `az login`, no
+sourced env file, and the result doesn't depend on whose shell it is:
+
 ```bash
-az login
-az account set --subscription <id>
-export AZURE_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
 python -c "import azure.mgmt.resource; print('azure SDK OK')"
+ansible-playbook playbooks/status.yml     # proves auth + SSH end to end
 ```
+
+Without the `vault_azure_*` entries it falls back to the Azure modules'
+`auth_source: auto`: `AZURE_*` env vars, `~/.azure/credentials`, then the
+az CLI login (`az login` + `az account set --subscription <id>`).
+`azure_resource_group` in `main.yml` must name the RG the VM lives in.
 
 ### AWS credentials (`cloud_provider: aws`)
 
@@ -150,7 +160,20 @@ ssh download@<public-ip>
 # archives under /mirror/oc-mirror/  (group fileservice)
 ```
 
-Admin keys remain `vm_ssh_public_key_path` / `vm_extra_ssh_public_key_files`.
+Admin keys are strings in `main.yml`, not file paths, so the play behaves the
+same from any machine:
+
+```yaml
+vm_ssh_public_keys:
+  - "ssh-ed25519 AAAA... you@laptop"          # first: baked into the VM at creation
+  - "ssh-ed25519 AAAA... colleague@laptop"
+```
+
+`configure.yml` makes this list the admin user's entire `authorized_keys`. To
+add someone, add their key and re-run configure (from a machine that can
+already log in). Removing a key and re-running configure revokes it.
+`vm_ssh_private_key_path` is empty by default, so ssh picks the key itself
+(agent or `~/.ssh/id_*`). Set it only if your key lives somewhere else.
 `vm_admin_user` defaults to `azureuser` on Azure and `ec2-user` on AWS.
 
 **Secrets** — the Red Hat pull secret, plus one entry per other registry your

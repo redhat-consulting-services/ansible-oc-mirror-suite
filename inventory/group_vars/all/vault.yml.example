@@ -36,6 +36,17 @@ vault_registry_credentials:
   #   username: "<deploy-token-user>"
   #   password: "<deploy-token>"
 
+# Azure service principal — every azure.azcollection call uses it (azure_auth
+# in main.yml), so running the play needs only the vault password: no az login
+# or shell env on the operator's machine. Leave these out to fall back to the
+# az CLI login (auth_source auto).
+#   az ad sp show --id <client-id>        # confirm it exists
+# Needs Contributor on azure_resource_group. Owner: <NAME>
+vault_azure_subscription_id: "<subscription-id>"
+vault_azure_client_id: "<app-client-id>"
+vault_azure_secret: "<client-secret>"
+vault_azure_tenant: "<tenant-id-or-domain>"
+
 # SSH public keys for the shared download user (download / fileservice).
 # Partners: ssh download@<public-ip> then rsync/scp under /mirror/oc-mirror/.
 # REQUIRED — configure fails if this list is missing/empty. One OpenSSH

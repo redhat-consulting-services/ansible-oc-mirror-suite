@@ -84,17 +84,20 @@
 - name: Apply sshd config now
   ansible.builtin.meta: flush_handlers
 
-- name: Collect SSH public keys for {{ vm_admin_user }}
-  ansible.builtin.set_fact:
-    _mirror_ssh_keys: >-
-      {{ _mirror_ssh_keys | default([])
-         + [lookup('file', item | expanduser) | trim] }}
-  loop: "{{ [vm_ssh_public_key_path] + (vm_extra_ssh_public_key_files | default([])) }}"
+- name: Admin SSH public keys must be OpenSSH key strings
+  ansible.builtin.assert:
+    that:
+      - vm_ssh_public_keys | default([]) | length > 0
+      - vm_ssh_public_keys | reject('match', '^(ssh-|ecdsa-|sk-)[^ ]+ [A-Za-z0-9+/=]+') | list | length == 0
+    fail_msg: >-
+      vm_ssh_public_keys in main.yml must list at least one public key, each the
+      full *.pub contents as a string ("ssh-ed25519 AAAA... user@host"), not a path.
+    quiet: true
 
 - name: Authorized keys for {{ vm_admin_user }}
   ansible.posix.authorized_key:
     user: "{{ vm_admin_user }}"
-    key: "{{ _mirror_ssh_keys | join('\n') }}"
+    key: "{{ vm_ssh_public_keys | map('trim') | join('\n') }}"
     exclusive: true
     state: present
 

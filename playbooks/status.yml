@@ -1,6 +1,9 @@
 ---
 - name: Discover mirror host
   hosts: localhost
+  # Azure credentials from vault (azure_auth in main.yml); ignored on AWS.
+  module_defaults:
+    group/azure.azcollection.all: "{{ azure_auth }}"
   gather_facts: false
   tasks:
     - name: Discover
