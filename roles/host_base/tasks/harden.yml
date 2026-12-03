@@ -1,0 +1,150 @@
+---
+# Internet-facing SSH (NSG may be 0.0.0.0/0): key-only auth + fail2ban.
+# Do not rely on the Azure NSG as the only control.
+
+- name: Import EPEL GPG key
+  ansible.builtin.rpm_key:
+    key: "https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-{{ ansible_facts['distribution_major_version'] }}"
+    state: present
+
+- name: Enable EPEL (fail2ban is not in base RHEL)
+  ansible.builtin.dnf:
+    name: "https://dl.fedoraproject.org/pub/epel/epel-release-latest-{{ ansible_facts['distribution_major_version'] }}.noarch.rpm"
+    state: present
+
+# firewalld before fail2ban-firewalld so the ban action's dependency is present.
+- name: firewalld present
+  ansible.builtin.dnf:
+    name: firewalld
+    state: present
+
+- name: Hardening packages
+  ansible.builtin.dnf:
+    name:
+      - fail2ban
+      - fail2ban-firewalld
+    state: present
+
+# OpenSSH first-match wins for AllowUsers. A leftover drop-in with only
+# azureuser produces: "not listed in AllowUsers" / "invalid user download".
+- name: "{{ download_user }} account must exist before AllowUsers"
+  ansible.builtin.command: getent passwd {{ download_user }}
+  changed_when: false
+
+- name: Partner SSH keys required in vault
+  ansible.builtin.assert:
+    that:
+      - vault_download_ssh_public_keys is defined
+      - (vault_download_ssh_public_keys | default([]) | select('string') | map('trim') | reject('equalto', '') | list | length) > 0
+    fail_msg: >-
+      vault_download_ssh_public_keys is missing or empty in vault.yml.
+      Add each partner's OpenSSH public key (see vault.yml.example), then re-run configure.
+    quiet: true
+
+- name: Find sshd drop-ins that may set AllowUsers
+  ansible.builtin.find:
+    paths:
+      - /etc/ssh/sshd_config.d
+    patterns: "*.conf"
+    excludes: "50-oc-mirror.conf"
+  register: _sshd_dropins
+
+- name: Drop competing AllowUsers outside our drop-in
+  ansible.builtin.replace:
+    path: "{{ item }}"
+    regexp: '(?m)^(\s*AllowUsers\b.*)$'
+    replace: '# oc-mirror: AllowUsers managed in 50-oc-mirror.conf\n# \1'
+  loop: "{{ (_sshd_dropins.files | default([]) | map(attribute='path') | list)
+            + ['/etc/ssh/sshd_config'] }}"
+  notify: Reload sshd
+
+- name: SSH — key-only, no root login
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/50-oc-mirror.conf
+    mode: "0644"
+    content: |
+      # Managed by Ansible (host_base). Internet-facing SSH: keys only.
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      ChallengeResponseAuthentication no
+      PermitRootLogin no
+      PubkeyAuthentication yes
+      AuthenticationMethods publickey
+      MaxAuthTries {{ ssh_max_auth_tries | default(20) }}
+      LoginGraceTime 60
+      X11Forwarding no
+      AllowAgentForwarding no
+      AllowTcpForwarding no
+      ClientAliveInterval 120
+      ClientAliveCountMax 3
+      AllowUsers {{ vm_admin_user }} {{ download_user }}
+  notify: Reload sshd
+
+# Apply AllowUsers before authorized_keys / partner reconnect attempts.
+- name: Apply sshd config now
+  ansible.builtin.meta: flush_handlers
+
+- name: Collect SSH public keys for {{ vm_admin_user }}
+  ansible.builtin.set_fact:
+    _mirror_ssh_keys: >-
+      {{ _mirror_ssh_keys | default([])
+         + [lookup('file', item | expanduser) | trim] }}
+  loop: "{{ [vm_ssh_public_key_path] + (vm_extra_ssh_public_key_files | default([])) }}"
+
+- name: Authorized keys for {{ vm_admin_user }}
+  ansible.posix.authorized_key:
+    user: "{{ vm_admin_user }}"
+    key: "{{ _mirror_ssh_keys | join('\n') }}"
+    exclusive: true
+    state: present
+
+- name: Authorized keys for {{ download_user }} (from vault)
+  ansible.posix.authorized_key:
+    user: "{{ download_user }}"
+    key: "{{ vault_download_ssh_public_keys | map('trim') | reject('equalto', '') | join('\n') }}"
+    exclusive: true
+    state: present
+  no_log: true
+
+- name: fail2ban sshd jail
+  ansible.builtin.copy:
+    dest: /etc/fail2ban/jail.d/sshd.local
+    mode: "0644"
+    content: |
+      # Managed by Ansible (host_base).
+      # Soft limits: each wrong key the client offers counts as one failure.
+      [sshd]
+      enabled = true
+      backend = systemd
+      maxretry = {{ fail2ban_sshd_maxretry | default(25) }}
+      findtime = {{ fail2ban_sshd_findtime | default('15m') }}
+      bantime = {{ fail2ban_sshd_bantime | default('15m') }}
+      banaction = firewallcmd-rich-rules
+      banaction_allports = firewallcmd-rich-rules
+  notify: Restart fail2ban
+
+- name: firewalld running
+  ansible.builtin.systemd:
+    name: firewalld
+    state: started
+    enabled: true
+
+- name: firewalld — allow SSH
+  ansible.posix.firewalld:
+    service: ssh
+    permanent: true
+    state: enabled
+    immediate: true
+
+- name: fail2ban enabled and running
+  ansible.builtin.systemd:
+    name: fail2ban
+    state: started
+    enabled: true
+
+# Drop bans from the previous harsh jail so partners can reconnect after soften.
+- name: Clear active fail2ban bans
+  ansible.builtin.command: fail2ban-client unban --all
+  register: _f2b_unban
+  changed_when: (_f2b_unban.stdout | default('0') | trim | int) > 0
+  failed_when: false

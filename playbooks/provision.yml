@@ -1,0 +1,26 @@
+---
+# Creates cloud resources (Azure or AWS), then waits until the VM accepts SSH.
+- name: Provision mirror host
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Cloud provider must be azure or aws
+      ansible.builtin.assert:
+        that: cloud_provider | default('') in ['azure', 'aws']
+        fail_msg: "cloud_provider must be 'azure' or 'aws' (got {{ cloud_provider | default('(unset)') }})."
+        quiet: true
+
+    - name: Provision {{ cloud_provider }} resources
+      ansible.builtin.include_role:
+        name: "{{ cloud_provider }}_vm"
+
+    - name: Discover the new host
+      ansible.builtin.include_tasks: tasks/discover-host.yml
+
+- name: Wait for the VM
+  hosts: mirror_hosts
+  gather_facts: false
+  tasks:
+    - name: SSH reachable
+      ansible.builtin.wait_for_connection:
+        timeout: 600

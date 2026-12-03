@@ -1,0 +1,20 @@
+---
+- name: Discover mirror host
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Discover
+      ansible.builtin.include_tasks: tasks/discover-host.yml
+
+- name: Mirror status
+  hosts: mirror_hosts
+  gather_facts: false
+  tasks:
+    - name: Status
+      ansible.builtin.command: "{{ mirror_tmpdir }}/mirror-status.sh"
+      register: _status
+      changed_when: false
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "{{ _status.stdout_lines }}"

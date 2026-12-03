@@ -1,0 +1,50 @@
+---
+# Resolves the mirror EC2 instance from AWS by Name tag + Elastic IP.
+- name: Look up the mirror instance
+  amazon.aws.ec2_instance_info:
+    region: "{{ aws_region }}"
+    filters:
+      "tag:Name": "{{ vm_name }}"
+      instance-state-name:
+        - pending
+        - running
+        - stopping
+        - stopped
+  register: _aws_inst
+
+- name: Mirror instance must exist
+  ansible.builtin.assert:
+    that: (_aws_inst.instances | default([]) | length) > 0
+    fail_msg: "No EC2 instance tagged Name={{ vm_name }} in {{ aws_region }}. Run playbooks/provision.yml first."
+    quiet: true
+
+- name: Look up Elastic IP for the instance
+  amazon.aws.ec2_eip_info:
+    region: "{{ aws_region }}"
+    filters:
+      "tag:Name": "{{ vm_name }}-eip"
+  register: _aws_eip_disc
+
+- name: Resolve public IP (EIP preferred, else instance public IP)
+  ansible.builtin.set_fact:
+    _mirror_public_ip: >-
+      {{
+        (_aws_eip_disc.addresses | default([]) | map(attribute='public_ip') | list | first)
+        | default(_aws_inst.instances[0].public_ip_address | default(''), true)
+      }}
+
+- name: Mirror host must have a public IP
+  ansible.builtin.assert:
+    that: (_mirror_public_ip | default('') | length) > 0
+    fail_msg: "Instance {{ vm_name }} has no Elastic IP / public address. Re-run provision.yml."
+    quiet: true
+
+- name: Add mirror host to inventory
+  ansible.builtin.add_host:
+    name: "{{ vm_name }}"
+    groups: mirror_hosts
+    ansible_host: "{{ _mirror_public_ip }}"
+    ansible_user: "{{ vm_admin_user }}"
+    ansible_ssh_private_key_file: "{{ vm_ssh_private_key_path | expanduser }}"
+  changed_when: false
+

@@ -1,0 +1,14 @@
+apiVersion: mirror.openshift.io/v2alpha1
+kind: ImageSetConfiguration
+mirror:
+  # Container tooling and base images. Example of floating tags next to a
+  # digest pin; replace with what your clusters need.
+  additionalImages:
+    # Floating tags: re-resolved every run, so each snapshot gets the latest.
+    - name: quay.io/podman/stable:latest
+    - name: quay.io/skopeo/stable:latest
+    - name: registry.redhat.io/ubi9/ubi:latest
+    - name: registry.redhat.io/openshift4/ose-cli-rhel9:latest
+    # Digest pin: identical in every snapshot until you change it. Keep the
+    # tag it came from as a comment so the next bump is easy to find.
+    - name: registry.redhat.io/ubi9/ubi-minimal@sha256:ad46a275b07f104fed21342bb7c84928d966aaf1d3dd280e384f734b6db8ad8d  # amd64 child of latest

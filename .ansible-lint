@@ -1,0 +1,6 @@
+---
+# Project-internal roles that intentionally share variables (isc_run, ocp_version,
+# mirror_root, ...) across roles and templates. Prefixing every variable with its
+# role name is a convention for Galaxy-published roles and would only obscure that.
+skip_list:
+  - var-naming[no-role-prefix]

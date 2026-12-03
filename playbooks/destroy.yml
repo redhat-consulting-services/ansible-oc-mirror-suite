@@ -1,0 +1,46 @@
+---
+# Tears down the mirror host on Azure or AWS.
+#
+# Azure:
+#   ansible-playbook playbooks/destroy.yml -e confirm_destroy=rg-ocp-mirror
+#   ansible-playbook playbooks/destroy.yml -e confirm_destroy=rg-ocp-mirror \
+#     -e azure_delete_resource_group=true
+#
+# AWS:
+#   ansible-playbook playbooks/destroy.yml -e confirm_destroy=ocp-mirror
+#   ansible-playbook playbooks/destroy.yml -e confirm_destroy=ocp-mirror \
+#     -e aws_delete_vpc=true
+- name: Destroy mirror environment
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Cloud provider must be azure or aws
+      ansible.builtin.assert:
+        that: cloud_provider | default('') in ['azure', 'aws']
+        fail_msg: "cloud_provider must be 'azure' or 'aws' (got {{ cloud_provider | default('(unset)') }})."
+        quiet: true
+
+    - name: Require confirmation token
+      ansible.builtin.assert:
+        that: >-
+          confirm_destroy | default('') == (
+            azure_resource_group if cloud_provider == 'azure' else aws_stack_name
+          )
+        fail_msg: >-
+          {% if cloud_provider == 'azure' %}
+          This deletes the mirror VM and archives on the data disk
+          {{ 'and the entire resource group ' ~ azure_resource_group
+             if azure_delete_resource_group | bool else
+             '(resource group ' ~ azure_resource_group ~ ' is kept)' }}.
+          Re-run with -e confirm_destroy={{ azure_resource_group }}
+          {% else %}
+          This deletes the mirror EC2 instance, EIP, and archives on the data disk
+          {{ 'and the VPC stack ' ~ aws_stack_name
+             if aws_delete_vpc | bool else
+             '(VPC ' ~ aws_stack_name ~ ' is kept)' }}.
+          Re-run with -e confirm_destroy={{ aws_stack_name }}
+          {% endif %}
+        quiet: true
+
+    - name: Destroy {{ cloud_provider }} resources
+      ansible.builtin.include_tasks: "tasks/destroy-{{ cloud_provider }}.yml"

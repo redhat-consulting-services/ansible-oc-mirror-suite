@@ -1,0 +1,7 @@
+# Managed by Ansible (host_base). Rootless podman storage on the data disk.
+[storage]
+driver = "overlay"
+graphroot = "{{ podman_storage_dir }}"
+
+[storage.options.overlay]
+mount_program = "/usr/bin/fuse-overlayfs"

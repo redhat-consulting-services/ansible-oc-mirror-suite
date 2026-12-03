@@ -1,0 +1,33 @@
+apiVersion: mirror.openshift.io/v2alpha1
+kind: ImageSetConfiguration
+mirror:
+  # --- Red Hat operators (redhat-operator-index) ---
+  # Single filtered catalog → one CatalogSource (redhat-operators).
+  # Do NOT split this index across ISCs: a second filter overwrites the
+  # mirrored catalog path and OLM only sees the last set.
+  #
+  # Channel only → oc-mirror mirrors just the channel head. Add
+  # minVersion: <installed> (tools/cluster-versions.py) so the snapshot also
+  # holds the running version and the upgrade steps; maxVersion pins the
+  # target. See README "Upgrades".
+  operators:
+    - catalog: registry.redhat.io/redhat/redhat-operator-index:v4.20
+      packages:
+        # Red Hat Quay. defaultChannel is required when the package default
+        # (often a newer stable-3.x) is filtered out by the channel list.
+        - name: quay-operator
+          defaultChannel: stable-3.18
+          channels:
+            - name: stable-3.18
+
+        - name: openshift-gitops-operator
+          channels:
+            - name: latest
+
+        - name: openshift-pipelines-operator-rh
+          channels:
+            - name: latest
+
+        - name: openshift-cert-manager-operator
+          channels:
+            - name: stable-v1

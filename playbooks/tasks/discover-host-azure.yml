@@ -1,0 +1,26 @@
+---
+# Resolves the mirror VM from Azure rather than a static inventory entry, so
+# configure.yml / mirror.yml / status.yml each run standalone after a rebuild.
+- name: Look up the mirror host's public IP
+  azure.azcollection.azure_rm_publicipaddress_info:
+    resource_group: "{{ azure_resource_group }}"
+    name: "{{ vm_name }}-pip"
+  register: _pip
+
+- name: Mirror host must exist
+  ansible.builtin.assert:
+    that:
+      - _pip.publicipaddresses | length > 0
+      - _pip.publicipaddresses[0].ip_address | default('') | length > 0
+    fail_msg: "No public IP {{ vm_name }}-pip in {{ azure_resource_group }}. Run playbooks/provision.yml first."
+    quiet: true
+
+- name: Add mirror host to inventory
+  ansible.builtin.add_host:
+    name: "{{ vm_name }}"
+    groups: mirror_hosts
+    ansible_host: "{{ _pip.publicipaddresses[0].ip_address }}"
+    ansible_user: "{{ vm_admin_user }}"
+    ansible_ssh_private_key_file: "{{ vm_ssh_private_key_path | expanduser }}"
+  changed_when: false
+

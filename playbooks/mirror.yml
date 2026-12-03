@@ -1,0 +1,19 @@
+---
+# Deploys the selected ISCs and starts a run in tmux. Returns immediately.
+#   ansible-playbook playbooks/mirror.yml
+#   ansible-playbook playbooks/mirror.yml -e isc_only=redhat
+#   ansible-playbook playbooks/mirror.yml -e oc_mirror_dry_run=true
+#   ansible-playbook playbooks/mirror.yml -e oc_mirror_check_only=true
+#   ansible-playbook playbooks/mirror.yml -e oc_mirror_rehearse_only=true -e isc_only=redhat
+- name: Discover mirror host
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Discover
+      ansible.builtin.include_tasks: tasks/discover-host.yml
+
+- name: Start oc-mirror run
+  hosts: mirror_hosts
+  gather_facts: false
+  roles:
+    - oc_mirror_run

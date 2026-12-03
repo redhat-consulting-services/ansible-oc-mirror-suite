@@ -1,0 +1,25 @@
+---
+ocp_clients_base_url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/{{ ocp_version }}"
+
+# Tarball per tool, and the binaries each one contains. A wrong filename fails
+# the checksum lookup against sha256sum.txt rather than installing something
+# unverified. Optional url / checksum override the OCP clients defaults.
+ocp_client_tarballs:
+  - file: openshift-client-linux.tar.gz
+    binaries: [oc, kubectl]
+  - file: openshift-install-linux.tar.gz
+    binaries: [openshift-install]
+  # FIPS-capable installer (RHEL 9); extracts as openshift-install-fips.
+  # https://docs.redhat.com/en/documentation/openshift_container_platform/4.18/html/installation_overview/installing-fips
+  - file: openshift-install-rhel9-amd64.tar.gz
+    binaries: [openshift-install-fips]
+  # oc-mirror pinned to the release (not cgw/oc-mirror/latest): m2d, the
+  # rehearsal d2m and the disconnected d2m must all run the identical binary,
+  # and behaviour must not drift between runs. Same tarball ships across the
+  # gap from tools/<ocp_version>/.
+  - file: oc-mirror.rhel9.tar.gz
+    binaries: [oc-mirror]
+
+# On the data disk — extract must not fill the tiny root LV (/opt was 1.7G
+# of a 2G / and caused ENOSPC).
+ocp_tools_install_dir: "{{ mirror_root }}/ocp-tools/{{ ocp_version }}"

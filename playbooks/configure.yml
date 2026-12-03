@@ -1,0 +1,18 @@
+---
+- name: Discover mirror host
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Discover
+      ansible.builtin.include_tasks: tasks/discover-host.yml
+
+- name: Configure mirror host
+  hosts: mirror_hosts
+  roles:
+    - role: host_base
+      become: true
+    - role: ocp_tools
+      become: true
+    # As the admin user: auth.json must be owned by, and readable only by, the
+    # account that runs oc-mirror.
+    - role: registry_auth

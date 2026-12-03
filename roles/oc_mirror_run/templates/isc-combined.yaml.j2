@@ -1,0 +1,52 @@
+{# EMERGENCY one-shot: platform + redhat + certified + all additional-*.
+   Prefer split ISCs — a failure here re-runs the entire mirror (huge blast radius).
+   Editable sources stay under isc/; this file is generated at deploy.
+   Platforms (linux/amd64), when enabled, only on certified operators +
+   additionalImages — never on redhat (RHOAI related images without amd64
+   hard-fail). #}
+{%- set add_files = ['additional-tools.yaml', 'additional-apps.yaml'] -%}
+{%- set rh = lookup('ansible.builtin.file', isc_source_dir ~ '/redhat.yaml') | from_yaml -%}
+{%- set cert = lookup('ansible.builtin.file', isc_source_dir ~ '/certified.yaml') | from_yaml -%}
+{%- set ns = namespace(additionalImages=[]) -%}
+{%- for f in add_files -%}
+{%-   set doc = lookup('ansible.builtin.file', isc_source_dir ~ '/' ~ f) | from_yaml -%}
+{#-   namespace attributes can only be assigned with set; ns.update() is a silent no-op -#}
+{%-   set ns.additionalImages = ns.additionalImages + doc.mirror.get('additionalImages', []) -%}
+{%- endfor -%}
+{#- Gated like isc-static: oc-mirror 4.20 rejects per-image `platforms`, so
+    this stays off unless 'combined' is listed in oc_mirror_platforms_iscs. -#}
+{%- set platforms = (oc_mirror_default_platforms | default([]))
+      if ('combined' in (oc_mirror_platforms_iscs | default([]))) else [] -%}
+{%- if platforms | length > 0 -%}
+{%-   for op in cert.mirror.get('operators', []) -%}
+{%-     if not op.get('platforms') -%}
+{%-       set _ = op.update({'platforms': platforms}) -%}
+{%-     endif -%}
+{%-   endfor -%}
+{%-   for img in ns.additionalImages -%}
+{%-     if not img.get('platforms') -%}
+{%-       set _ = img.update({'platforms': platforms}) -%}
+{%-     endif -%}
+{%-   endfor -%}
+{%- endif -%}
+{%- set doc = {
+      'apiVersion': 'mirror.openshift.io/v2alpha1',
+      'kind': 'ImageSetConfiguration',
+      'mirror': {
+        'platform': {
+          'architectures': ['amd64'],
+          'channels': [dict({
+            'name': ocp_channel,
+            'minVersion': (ocp_upgrade_from | default('', true) or ocp_version),
+            'maxVersion': ocp_version,
+          }, **({'shortestPath': true} if (ocp_upgrade_from | default('', true) or ocp_version) != ocp_version else {}))],
+          'graph': true,
+        },
+        'operators': (rh.mirror.get('operators', []) + cert.mirror.get('operators', [])),
+        'additionalImages': ns.additionalImages,
+      },
+    } -%}
+{%- if oc_mirror_archive_size_gb | int > 0 -%}
+{%-   set _ = doc.update({'archiveSize': oc_mirror_archive_size_gb | int}) -%}
+{%- endif -%}
+{{ doc | to_nice_yaml(indent=2, sort_keys=False) }}

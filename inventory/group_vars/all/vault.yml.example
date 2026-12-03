@@ -1,0 +1,44 @@
+---
+# Template for inventory/group_vars/all/vault.yml. Never commit the real file.
+#
+#   cp vault.yml.example vault.yml
+#   <fill in>
+#   ansible-vault encrypt vault.yml
+#
+# auth.json on the host = the pull secret's auths + one entry per credential
+# below. Written 0600, never logged.
+
+# Red Hat pull secret, verbatim, as one line.
+# https://console.redhat.com/openshift/install/pull-secret
+# Prefer a registry service account over a personal login — runs are unattended.
+# Covers registry.redhat.io, registry.connect.redhat.com, quay.io.
+# Owner: <NAME>
+vault_rh_pull_secret: '{"auths":{"cloud.openshift.com":{"auth":"..."},"quay.io":{"auth":"..."},"registry.connect.redhat.com":{"auth":"..."},"registry.redhat.io":{"auth":"..."}}}'
+
+vault_registry_credentials:
+  # Docker Hub — public images, but anonymous pulls are rate-limited and stall
+  # a run partway through. Owner: <NAME>
+  - registry: docker.io
+    username: "<dockerhub-user>"
+    password: "<dockerhub-token>"
+
+  # Any other registry your image sets pull from: one entry each, plus a
+  # matching registry_test_images line in main.yml so configure proves the
+  # credential before a run starts. Examples:
+  #
+  # NVIDIA NGC — username is the literal string $oauthtoken.
+  # - registry: nvcr.io
+  #   username: "$oauthtoken"
+  #   password: "<ngc-api-key>"
+  #
+  # GitLab — deploy token or PAT with read_registry.
+  # - registry: registry.gitlab.com
+  #   username: "<deploy-token-user>"
+  #   password: "<deploy-token>"
+
+# SSH public keys for the shared download user (download / fileservice).
+# Partners: ssh download@<public-ip> then rsync/scp under /mirror/oc-mirror/.
+# REQUIRED — configure fails if this list is missing/empty. One OpenSSH
+# public key string per list entry (the partner's *.pub contents).
+vault_download_ssh_public_keys:
+  - "ssh-ed25519 AAAA... partner@example"

@@ -1,0 +1,57 @@
+---
+# Azure teardown. By default the resource group is kept
+# (azure_delete_resource_group: false) — only the VM and related network
+# objects this playbook created are removed.
+- name: Delete virtual machine (and its disks)
+  when: not (azure_delete_resource_group | bool)
+  azure.azcollection.azure_rm_virtualmachine:
+    resource_group: "{{ azure_resource_group }}"
+    name: "{{ vm_name }}"
+    state: absent
+    # Deletes OS + data disks, NICs and public IPs attached to the VM.
+    remove_on_absent:
+      - all
+
+- name: Delete network interface
+  when: not (azure_delete_resource_group | bool)
+  azure.azcollection.azure_rm_networkinterface:
+    resource_group: "{{ azure_resource_group }}"
+    name: "{{ vm_name }}-nic"
+    state: absent
+
+- name: Delete public IP
+  when: not (azure_delete_resource_group | bool)
+  azure.azcollection.azure_rm_publicipaddress:
+    resource_group: "{{ azure_resource_group }}"
+    name: "{{ vm_name }}-pip"
+    state: absent
+
+- name: Delete subnet
+  when: not (azure_delete_resource_group | bool)
+  azure.azcollection.azure_rm_subnet:
+    resource_group: "{{ azure_resource_group }}"
+    virtual_network_name: "{{ azure_vnet_name }}"
+    name: "{{ azure_subnet_name }}"
+    state: absent
+
+- name: Delete network security group
+  when: not (azure_delete_resource_group | bool)
+  azure.azcollection.azure_rm_securitygroup:
+    resource_group: "{{ azure_resource_group }}"
+    name: "{{ azure_nsg_name }}"
+    state: absent
+
+- name: Delete virtual network
+  when: not (azure_delete_resource_group | bool)
+  azure.azcollection.azure_rm_virtualnetwork:
+    resource_group: "{{ azure_resource_group }}"
+    name: "{{ azure_vnet_name }}"
+    state: absent
+
+- name: Delete entire resource group
+  when: azure_delete_resource_group | bool
+  azure.azcollection.azure_rm_resourcegroup:
+    name: "{{ azure_resource_group }}"
+    location: "{{ azure_location }}"
+    state: absent
+    force_delete_nonempty: true

@@ -1,0 +1,7 @@
+# Used for ISCs that are not in oc_mirror_keep_signatures
+# (certified, additional-*, …).
+# --remove-signatures alone strips classic Docker signatures; cosign/sigstore
+# attachments (sha256-….sig / sha256-… tags) need this, or archive fails with
+# "manifest unknown" for incomplete attachment tags in the local cache.
+default-docker:
+  use-sigstore-attachments: false

@@ -1,0 +1,8 @@
+# Partner images on registry.connect.redhat.com often have no sigstore
+# attachment tags (….sig). oc-mirror still tries to read them and fails with:
+#   reading signatures: reading manifest sha256-….sig … name unknown
+# while skopeo copy of the same image succeeds. Disable attachment lookup for
+# this registry only — registry.redhat.io signatures stay enabled.
+docker:
+  registry.connect.redhat.com:
+    use-sigstore-attachments: false

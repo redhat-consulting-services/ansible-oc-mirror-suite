@@ -1,0 +1,10 @@
+---
+# Cloud-agnostic entry: configure / mirror / status / provision all include this.
+- name: Cloud provider must be azure or aws
+  ansible.builtin.assert:
+    that: cloud_provider | default('') in ['azure', 'aws']
+    fail_msg: "cloud_provider must be 'azure' or 'aws' (got {{ cloud_provider | default('(unset)') }})."
+    quiet: true
+
+- name: Discover mirror host ({{ cloud_provider }})
+  ansible.builtin.include_tasks: "discover-host-{{ cloud_provider }}.yml"

@@ -1,0 +1,79 @@
+---
+# Where the editable ISC sources live on the controller.
+isc_source_dir: "{{ playbook_dir }}/../isc"
+
+# Name → how to produce it and what to call it on the host. Platform is
+# rendered from ocp_version; the rest are copied from isc/.
+isc_sources:
+  platform:
+    template: isc-platform.yaml.j2
+    file: "{{ ocp_version }}.yaml"
+  # additionalImages — free to split (no catalog overwrite).
+  additional-tools:
+    src: additional-tools.yaml
+    file: additional-tools.yaml
+  additional-apps:
+    src: additional-apps.yaml
+    file: additional-apps.yaml
+  # One CatalogSource each — do not split further.
+  certified:
+    src: certified.yaml
+    file: certified.yaml
+  redhat:
+    src: redhat.yaml
+    file: redhat.yaml
+  # Emergency one-shot: platform + redhat + certified + all additional-*.
+  # Huge blast radius — prefer split ISCs for day-to-day and reruns.
+  combined:
+    template: isc-combined.yaml.j2
+    file: combined.yaml
+    check_srcs:
+      - redhat.yaml
+      - certified.yaml
+
+oc_mirror_tmux_session: oc-mirror
+# Lock + scripts under tmp so workspaces under oc-mirror/ stay archive-only.
+oc_mirror_lock: "{{ mirror_tmpdir }}/oc-mirror.run.lock"
+oc_mirror_run_script: "{{ mirror_tmpdir }}/run-mirror.sh"
+oc_mirror_status_script: "{{ mirror_tmpdir }}/mirror-status.sh"
+
+# Set true to deploy configs and scripts without starting a run.
+oc_mirror_dry_run: false
+# Set true to run Phase A only (catalog preflight + dry-run + inspect every
+# image) in tmux. Nothing is pulled into archives; STATUS files are untouched.
+oc_mirror_check_only: false
+# Set true to re-run only the d2m rehearsal on finished workspaces.
+oc_mirror_rehearse_only: false
+
+# Rehearsal: after m2d, d2m each workspace into a throwaway local registry and
+# verify every image landed. Needs ~2× the set's archive size free on the data
+# disk (d2m cache + registry copy); short on space → STATUS OK-UNREHEARSED.
+oc_mirror_rehearse: true
+oc_mirror_rehearse_free_factor: 2.2
+oc_mirror_rehearse_port: 5000
+oc_mirror_rehearse_registry_image: docker.io/library/registry:2
+
+# Per-image retries inside oc-mirror (--retry-times / --retry-delay).
+oc_mirror_retry_times: 3
+oc_mirror_retry_delay: 10s
+# Appended to every m2d invocation, e.g. ["--parallel-images", "4"].
+oc_mirror_extra_args: []
+# Image preflight: parallel skopeo inspects, and registries to skip (each
+# inspect is a manifest GET, which Docker Hub counts against pull limits).
+oc_mirror_image_check_workers: 16
+oc_mirror_image_check_skip_registries: []
+
+# ISCs that keep image signatures in the archive. Overridden in inventory.
+oc_mirror_keep_signatures:
+  - platform
+  - redhat
+
+# registries.d profile that disables cosign/sigstore attachments (see files/).
+oc_mirror_registries_d_nosig: "{{ mirror_tmpdir }}/registries.d-nosig"
+
+# Which ISCs get oc_mirror_default_platforms injected (see inventory). Empty:
+# oc-mirror 4.20 rejects a per-image `platforms` field.
+oc_mirror_platforms_iscs: []
+oc_mirror_default_platforms:
+  - os: linux
+    architecture: amd64

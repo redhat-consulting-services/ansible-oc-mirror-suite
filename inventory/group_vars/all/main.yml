@@ -1,0 +1,226 @@
+---
+# =============================================================================
+# Mirror host — environment definition (Azure or AWS)
+#
+# This is the only file you edit per environment. Secrets live in vault.yml
+# (see vault.yml.example). Everything below is non-sensitive.
+# =============================================================================
+
+# ---- Cloud provider ---------------------------------------------------------
+# azure | aws — selects provision / discover / destroy roles. Configure and
+# mirror playbooks are cloud-agnostic once the host is up.
+cloud_provider: azure
+
+# SSH: only inbound rule. Default is open (0.0.0.0/0) so a third party can
+# reach the host to pull archives. Host hardening (key-only SSH, fail2ban)
+# is applied by host_base — do not rely on the cloud SG/NSG alone. Narrow
+# this CIDR if the mirror host is only accessed from a known network.
+admin_source_cidr: "0.0.0.0/0"
+
+# ---- Azure (used when cloud_provider: azure) --------------------------------
+# Location is passed explicitly to every resource — never inherited from a
+# CLI default.
+azure_location: northeurope
+azure_resource_group: rg-ocp-mirror
+# When true, destroy.yml deletes the entire resource group. Default false —
+# leave assigned or shared RGs intact and only remove the mirror host resources.
+azure_delete_resource_group: false
+azure_tags:
+  purpose: ocp-mirror
+  managed-by: ansible
+
+azure_vnet_name: vnet-ocp-mirror
+azure_vnet_cidr: 10.60.0.0/24
+azure_subnet_name: snet-mirror
+azure_subnet_cidr: 10.60.0.0/26
+azure_nsg_name: nsg-ocp-mirror
+
+# ---- AWS (used when cloud_provider: aws) ------------------------------------
+# Auth: AWS CLI profile / env (AWS_PROFILE, AWS_REGION) — parallel to az login.
+aws_region: eu-north-1
+# confirm_destroy must equal this value. Also used as the Name prefix / stack tag.
+aws_stack_name: ocp-mirror
+# When true, destroy also deletes VPC, subnet, IGW, routes. Default false —
+# terminate instance + EIP + SG + key; leave the VPC for reuse.
+aws_delete_vpc: false
+aws_tags:
+  purpose: ocp-mirror
+  managed-by: ansible
+
+aws_vpc_cidr: 10.60.0.0/24
+aws_subnet_cidr: 10.60.0.0/26
+aws_instance_type: m5.2xlarge   # ~8 vCPU / 32 GiB — comparable to D8s_v5
+aws_root_volume_gb: 128
+aws_data_volume_type: gp3
+# Official Red Hat account; Hourly/PAYG RHEL 9 HVM x86_64.
+aws_ami_owners:
+  - "309956199498"
+aws_ami_name_pattern: "RHEL-9*_HVM-*-x86_64-*"
+
+# ---- VM (shared) ------------------------------------------------------------
+vm_name: ocp-mirror-01
+# Azure Marketplace size (ignored on AWS — see aws_instance_type).
+vm_size: Standard_D8s_v5
+# RHEL on Azure → azureuser; RHEL on AWS → ec2-user.
+vm_admin_user: "{{ 'ec2-user' if cloud_provider == 'aws' else 'azureuser' }}"
+vm_ssh_public_key_path: ~/.ssh/id_ed25519.pub
+vm_ssh_private_key_path: ~/.ssh/id_ed25519
+# Extra public-key files for the admin user. Partner keys go in vault under
+# vault_download_ssh_public_keys for the download user.
+vm_extra_ssh_public_key_files: []
+# Per-connection auth attempts before sshd drops the client. Agents often offer
+# several keys; too low feels like an instant disconnect on first login.
+ssh_max_auth_tries: 20
+vm_image:
+  publisher: RedHat
+  offer: RHEL
+  sku: 9-lvm-gen2              # PAYG — no marketplace plan acceptance needed
+  version: latest
+vm_os_disk_gb: 128
+
+# Single data disk mounted at mirror_root. Sized for: shared oc-mirror cache,
+# every workspace's archives, and rootless podman storage — all on one volume.
+# The d2m rehearsal temporarily needs ~2.2× the largest set's archives on top;
+# at 2048 the redhat set likely ends OK-UNREHEARSED. 4096 rehearses every set.
+data_disk_size_gb: 4096
+data_disk_type: Premium_LRS    # Azure managed-disk type (ignored on AWS)
+data_disk_lun: 0               # Azure LUN (ignored on AWS)
+# Azure: stable LUN symlinks. AWS: empty — host_base uses lsblk (largest
+# non-root disk) so Nitro nvme names do not need to be guessed.
+data_disk_device_paths: "{{ (
+    [
+      '/dev/disk/azure/data/by-lun/' ~ (data_disk_lun | string),
+      '/dev/disk/azure/scsi1/lun' ~ (data_disk_lun | string)
+    ]
+    if cloud_provider == 'azure' else []
+  ) }}"
+
+# ---- Host layout ------------------------------------------------------------
+mirror_root: /mirror
+# Shared group for archive access. admin and download are both members;
+# everything under mirror_root/oc-mirror is group-owned by this group (setgid).
+mirror_group: fileservice
+# Unprivileged SSH account for third parties pulling archives (keys in vault).
+download_user: download
+admin_home: "/home/{{ vm_admin_user }}"
+
+# Large writers must stay on the data disk. Defaults are under mirror_root;
+# override only if you mount another volume. Leaving these on the OS disk
+# fills the tiny root LV and aborts mid-run.
+# Per-ISC caches: {{ oc_mirror_cache_dir }}/<isc>/ — one shared cache across
+# sets caused cross-ISC resume/corruption issues. Costs more disk; safer.
+oc_mirror_cache_dir: "{{ mirror_root }}/.oc-mirror-cache"
+mirror_tmpdir: "{{ mirror_root }}/tmp"
+podman_storage_dir: "{{ mirror_root }}/.podman-storage"
+
+# fail2ban sshd jail — soft defaults. SSH agents offer many keys; each rejected
+# key counts as a failure, so low maxretry bans legitimate partners instantly.
+fail2ban_sshd_maxretry: 25
+fail2ban_sshd_findtime: 15m
+fail2ban_sshd_bantime: 15m
+
+# ---- OpenShift --------------------------------------------------------------
+# Drives: client/installer/oc-mirror downloads, and the platform ISC
+# (channel, min/max version). Operator catalog tags in isc/*.yaml are checked
+# against this minor before any run.
+# ocp_version: the TARGET release (clients, installer and oc-mirror follow it).
+# ocp_upgrade_from: what the clusters RUN today. Leave empty when they already
+# run ocp_version. When set, the platform set mirrors the upgrade path
+# from → to (shortestPath: running release, required hops, target), so the
+# snapshot is self-sufficient for both the current and the upgraded cluster.
+# For a minor upgrade, ocp_channel follows the target (stable-4.21 also lists
+# the 4.20.z releases that have an edge into 4.21). See README "Upgrades".
+ocp_version: "4.20.23"
+ocp_upgrade_from: ""
+ocp_channel: "stable-{{ ocp_version.split('.')[:2] | join('.') }}"
+
+# ---- ISC selection ----------------------------------------------------------
+# Which image sets to mirror on this run. Order is fixed by isc_run_order.
+# Override on the command line without editing this file:
+#   ansible-playbook playbooks/mirror.yml -e isc_only=additional-tools,redhat
+isc_selection:
+  bootstrap: true             # Quay/Postgres/Redis → oci-archive (registry bootstrap)
+  additional-tools: true      # container tooling + base images (floating tags: fail first)
+  additional-apps: true       # application images from public registries
+  platform: true
+  certified: true              # one CatalogSource (certified-operators)
+  redhat: true                 # one CatalogSource (redhat-operators) — largest
+  combined: false              # emergency one-shot; huge blast radius
+
+# Fragile sets first: they span the most registries and fail soonest.
+# Largest set last: a failure early costs minutes, not hours.
+# combined is mutually exclusive with the split sets in practice — pick one.
+isc_run_order:
+  - bootstrap
+  - additional-tools
+  - additional-apps
+  - platform
+  - certified
+  - redhat
+  - combined
+
+# ---- oc-mirror behaviour ----------------------------------------------------
+# Top-level archiveSize injected into every ISC at deploy time (GiB).
+# Bounds the cost of one corrupt or interrupted transfer. 0 = leave unset.
+oc_mirror_archive_size_gb: 50
+oc_mirror_image_timeout: 20m
+oc_mirror_max_attempts: 5      # whole-ISC retries; only for transient failures
+oc_mirror_retry_delay_s: 60
+# Per-image retries inside oc-mirror — absorb blips without a whole-ISC retry.
+oc_mirror_retry_times: 3
+oc_mirror_retry_delay: 10s
+# Phase A inspects every image before any download. Add docker.io here if the
+# extra manifest GETs strain your Docker Hub pull budget.
+oc_mirror_image_check_workers: 16
+oc_mirror_image_check_skip_registries: []
+# After m2d, d2m each set into a throwaway local registry and verify every
+# image — proves the archive before transfer. Needs ~2.2× the set's archive
+# size free; sets that do not fit finish as OK-UNREHEARSED (see data_disk_size_gb).
+oc_mirror_rehearse: true
+oc_mirror_rehearse_free_factor: 2.2
+# Preflight: auto-write defaultChannel when the catalog default drifts past the
+# selected channel (common; e.g. GPU operator). Set skip_missing true to drop
+# packages absent from the index and continue rather than failing the set.
+oc_mirror_preflight_auto_fix: true
+oc_mirror_preflight_skip_missing: false
+# Keep cosign/sigstore tags only for RH-signed sets. All other ISCs get
+# --remove-signatures=true and --registries.d with use-sigstore-attachments
+# false (certified/third-party cosign tags are often incomplete and break
+# archive with "manifest unknown").
+oc_mirror_keep_signatures:
+  - platform
+  - redhat
+# Per-image `platforms` injected at deploy into catalogs/additionalImages for
+# ISCs listed below, plus a linux/amd64 check in the image preflight.
+# EMPTY on purpose: oc-mirror 4.20 (v2alpha1) has no per-image platforms field
+# and rejects the ISC ("unknown field \"platforms\""). Those sets therefore
+# mirror full multi-arch lists. Only the platform ISC filters by arch, via
+# mirror.platform.architectures. Re-enable only with an oc-mirror that
+# accepts the field. Never list redhat: RHOAI related images like
+# odh-vllm-cpu are s390x/ppc64le-only and would hard-fail.
+oc_mirror_platforms_iscs: []
+oc_mirror_default_platforms:
+  - os: linux
+    architecture: amd64
+
+
+# ---- Registry bootstrap images ----------------------------------------------
+# Copied with skopeo to oci-archive, not oc-mirror: the target registry does
+# not exist yet when these are needed. Selected via isc_selection.bootstrap.
+bootstrap_images:
+  - name: quay-rhel9
+    ref: registry.redhat.io/quay/quay-rhel9:v3.18.0
+  - name: postgresql-15
+    ref: registry.redhat.io/rhel9/postgresql-15:latest
+  - name: redis-6
+    ref: registry.redhat.io/rhel9/redis-6:latest
+
+# ---- Credential verification ------------------------------------------------
+# One image per authenticated registry. Checked after auth.json is written,
+# before any run can start — a missing credential otherwise fails hours in.
+registry_test_images:
+  - registry.redhat.io/ubi9/ubi:latest
+  - registry.connect.redhat.com/elastic/eck-operator:3.5.0
+  - docker.io/library/nginx:1.27
+  # One line per extra registry in vault_registry_credentials, e.g.:
+  # - nvcr.io/nvidia/cuda:12.4.1-base-ubi9

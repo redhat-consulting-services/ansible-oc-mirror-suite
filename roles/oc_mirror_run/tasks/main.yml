@@ -1,0 +1,294 @@
+---
+# ---- Selection ---------------------------------------------------------------
+- name: Resolve which image sets run this time
+  ansible.builtin.set_fact:
+    _isc_requested: >-
+      {{ (isc_only | split(',') | map('trim') | reject('equalto', '') | list)
+         if (isc_only | default('') | length > 0)
+         else (isc_selection | dict2items | selectattr('value') | map(attribute='key') | list) }}
+
+- name: Order the selection
+  ansible.builtin.set_fact:
+    isc_run: "{{ isc_run_order | select('in', _isc_requested) | list }}"
+
+- name: Selection must be non-empty and use known names
+  ansible.builtin.assert:
+    that:
+      - _isc_requested | difference(isc_run_order) | length == 0
+      - isc_run | length > 0
+    fail_msg: >-
+      Unknown or empty selection: {{ _isc_requested }}.
+      Valid names: {{ isc_run_order | join(', ') }}
+    quiet: true
+
+# A catalog tag that lags ocp_version mirrors operators for the wrong release,
+# and channel names differ between catalog versions — so this is a hard stop,
+# not a warning.
+- name: Operator catalog tags must match the OCP minor
+  vars:
+    # Catalogs may follow the running minor (ocp_upgrade_from) during a minor
+    # upgrade: operators move to target-compatible versions from the old
+    # catalog first, the catalog tag moves after the platform upgrade.
+    _minors: "{{ [ocp_version, ocp_upgrade_from | default('', true) or ocp_version]
+                 | map('split', '.') | map('batch', 2) | map('first') | map('join', '.') | unique }}"
+    _tags: >-
+      {{ lookup('ansible.builtin.file', isc_source_dir ~ '/' ~ isc_sources[item].src)
+         | regex_findall('-index:v([0-9]+\.[0-9]+)') | unique }}
+  ansible.builtin.assert:
+    that: _tags | reject('in', _minors) | list | length == 0
+    fail_msg: >-
+      isc/{{ isc_sources[item].src }} pins catalog v{{ _tags | join(', v') }}
+      but ocp_version is {{ ocp_version }}{{ (' (upgrading from ' ~ ocp_upgrade_from ~ ')')
+      if (ocp_upgrade_from | default('', true)) else '' }}. Update the index tags,
+      then expect channel names to need re-checking — preflight will report which.
+    quiet: true
+  loop: "{{ isc_run | reject('in', ['bootstrap', 'platform', 'combined']) | list }}"
+  when: isc_sources[item].src is defined
+
+- name: Combined ISC catalog tags must match the OCP minor
+  vars:
+    _minors: "{{ [ocp_version, ocp_upgrade_from | default('', true) or ocp_version]
+                 | map('split', '.') | map('batch', 2) | map('first') | map('join', '.') | unique }}"
+    _tags: >-
+      {{ lookup('ansible.builtin.file', isc_source_dir ~ '/' ~ item)
+         | regex_findall('-index:v([0-9]+\.[0-9]+)') | unique }}
+  ansible.builtin.assert:
+    that: _tags | reject('in', _minors) | list | length == 0
+    fail_msg: >-
+      isc/{{ item }} (via combined) pins catalog v{{ _tags | join(', v') }}
+      but ocp_version is {{ ocp_version }}.
+    quiet: true
+  loop: "{{ isc_sources.combined.check_srcs }}"
+  when: "'combined' in isc_run"
+
+- name: Selected this run
+  ansible.builtin.debug:
+    msg: "{{ isc_run | join(' → ') }}"
+
+# ---- Refuse a second writer --------------------------------------------------
+- name: Check whether a run already holds the lock
+  ansible.builtin.command: "flock -n {{ oc_mirror_lock }} true"
+  register: _lock
+  changed_when: false
+  failed_when: false
+
+- name: One run at a time
+  ansible.builtin.assert:
+    that: _lock.rc == 0
+    fail_msg: >-
+      A run is in progress (lock held). Watch it with:
+      ssh {{ vm_admin_user }}@{{ ansible_host }} -t tmux attach -t {{ oc_mirror_tmux_session }}
+    quiet: true
+
+# ---- Deploy ------------------------------------------------------------------
+- name: Workspace per image set
+  ansible.builtin.file:
+    path: "{{ mirror_root }}/oc-mirror/{{ item }}"
+    state: directory
+    group: "{{ mirror_group }}"
+    mode: "2775"
+  loop: "{{ isc_run }}"
+
+- name: Platform ISC, rendered from ocp_version
+  ansible.builtin.template:
+    src: isc-platform.yaml.j2
+    dest: "{{ mirror_root }}/oc-mirror/platform/{{ isc_sources.platform.file }}"
+    group: "{{ mirror_group }}"
+    mode: "0664"
+  when: "'platform' in isc_run"
+
+- name: Combined ISC (emergency one-shot — platform+redhat+certified+additional)
+  ansible.builtin.template:
+    src: isc-combined.yaml.j2
+    dest: "{{ mirror_root }}/oc-mirror/combined/{{ isc_sources.combined.file }}"
+    group: "{{ mirror_group }}"
+    mode: "0664"
+  when: "'combined' in isc_run"
+
+- name: Static ISCs, verbatim with archiveSize enforced
+  ansible.builtin.template:
+    src: isc-static.yaml.j2
+    dest: "{{ mirror_root }}/oc-mirror/{{ isc_name }}/{{ isc_sources[isc_name].file }}"
+    group: "{{ mirror_group }}"
+    mode: "0664"
+  loop: "{{ isc_run | reject('in', ['bootstrap', 'platform', 'combined']) | list }}"
+  loop_control:
+    loop_var: isc_name
+
+- name: Deployed ISCs must parse
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "import sys, yaml; d = yaml.safe_load(open(sys.argv[1])); assert d['kind'] == 'ImageSetConfiguration'"
+      - "{{ mirror_root }}/oc-mirror/{{ item }}/{{ isc_sources[item].file }}"
+  loop: "{{ isc_run | reject('equalto', 'bootstrap') | list }}"
+  changed_when: false
+
+- name: Preflight checker
+  ansible.builtin.copy:
+    src: isc-preflight.py
+    dest: "{{ mirror_root }}/oc-mirror/tools/isc-preflight.py"
+    group: "{{ mirror_group }}"
+    mode: "0775"
+
+# Image-level preflight, error classification and post-push verify. Lives in
+# tools/ so it crosses the air gap with the archives (d2m-push.sh uses it).
+- name: Image checker
+  ansible.builtin.copy:
+    src: mirror-check.py
+    dest: "{{ mirror_root }}/oc-mirror/tools/mirror-check.py"
+    group: "{{ mirror_group }}"
+    mode: "0775"
+
+# Disconnected-side tools; travel with the archives. d2m-push.sh: guarded d2m
+# for one set. push-all.sh: every set in run order, then
+# merge-cluster-resources.py folds the per-set IDMS/ITMS into one of each.
+# cluster-versions.py: what a cluster runs (input for the next snapshot).
+# verify-sha256sums.ps1: checksum check on a Windows copy (external drive).
+# quay-drop-snapshot.py: delete an old monthly snapshot (repository prefix).
+- name: Disconnected-side push scripts
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ mirror_root }}/oc-mirror/tools/{{ item }}"
+    group: "{{ mirror_group }}"
+    mode: "0775"
+  loop:
+    - d2m-push.sh
+    - push-all.sh
+    - merge-cluster-resources.py
+    - cluster-versions.py
+    - verify-sha256sums.ps1
+    - quay-drop-snapshot.py
+
+- name: Push scripts must pass bash syntax check
+  ansible.builtin.command: "bash -n {{ mirror_root }}/oc-mirror/tools/{{ item }}"
+  loop:
+    - d2m-push.sh
+    - push-all.sh
+  changed_when: false
+
+# d2m of a signature-stripped set needs the same no-sigstore profile as m2d.
+- name: No-sigstore registries.d shipped with the tools
+  ansible.builtin.copy:
+    src: registries.d-nosig/
+    dest: "{{ mirror_root }}/oc-mirror/tools/registries.d-nosig/"
+    group: "{{ mirror_group }}"
+    mode: "0664"
+
+# ~300 KB image d2m-push.sh pushes to prove auth/org/nesting before 500 GB.
+- name: Probe image for d2m-push.sh
+  ansible.builtin.command:
+    argv:
+      - skopeo
+      - copy
+      - --authfile={{ admin_home }}/.config/containers/auth.json
+      - --override-os=linux
+      - --override-arch=amd64
+      - docker://registry.k8s.io/pause:3.10
+      - oci-archive:{{ mirror_root }}/oc-mirror/tools/probe.tar
+    creates: "{{ mirror_root }}/oc-mirror/tools/probe.tar"
+  environment:
+    TMPDIR: "{{ mirror_tmpdir }}"
+
+- name: Python helpers must compile
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      # Syntax check only. compile() writes nothing; py_compile with
+      # cfile='/dev/null' is rejected by Python 3.9 (non-regular file).
+      - "import sys; [compile(open(f).read(), f, 'exec') for f in sys.argv[1:]]"
+      - "{{ mirror_root }}/oc-mirror/tools/mirror-check.py"
+      - "{{ mirror_root }}/oc-mirror/tools/isc-preflight.py"
+      - "{{ mirror_root }}/oc-mirror/tools/merge-cluster-resources.py"
+      - "{{ mirror_root }}/oc-mirror/tools/cluster-versions.py"
+      - "{{ mirror_root }}/oc-mirror/tools/quay-drop-snapshot.py"
+  changed_when: false
+
+- name: Preflight signature policy (bundled; skopeo --policy)
+  ansible.builtin.copy:
+    src: policy.json
+    dest: "{{ mirror_root }}/oc-mirror/tools/policy.json"
+    group: "{{ mirror_group }}"
+    mode: "0664"
+
+- name: Script directory on the data disk
+  ansible.builtin.file:
+    path: "{{ mirror_tmpdir }}"
+    state: directory
+    mode: "1777"
+
+- name: Registries.d profile — no sigstore attachments
+  ansible.builtin.file:
+    path: "{{ oc_mirror_registries_d_nosig }}"
+    state: directory
+    mode: "0755"
+
+- name: Deploy no-sigstore registries.d
+  ansible.builtin.copy:
+    src: registries.d-nosig/
+    dest: "{{ oc_mirror_registries_d_nosig }}/"
+    mode: "0644"
+
+- name: Remove scripts/lock previously kept under oc-mirror/
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ mirror_root }}/oc-mirror/run-mirror.sh"
+    - "{{ mirror_root }}/oc-mirror/mirror-status.sh"
+    - "{{ mirror_root }}/oc-mirror/.run.lock"
+
+- name: Run and status scripts
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    # Leave group as the admin primary group. /mirror/tmp is 1777 (no setgid),
+    # so chgrp to fileservice fails for a non-root play; only azureuser runs these.
+    mode: "0775"
+  loop:
+    - src: run-mirror.sh.j2
+      dest: "{{ oc_mirror_run_script }}"
+    - src: mirror-status.sh.j2
+      dest: "{{ oc_mirror_status_script }}"
+
+- name: Run script must pass bash syntax check
+  ansible.builtin.command: "bash -n {{ oc_mirror_run_script }}"
+  changed_when: false
+
+# ---- Launch ------------------------------------------------------------------
+# Detached in tmux: a run takes hours and must survive the SSH session and
+# Ansible exiting. `exec bash` keeps the window open for inspection after it
+# finishes; the lock, not the session, is what marks a run as active.
+- name: Clear a finished session from a previous run
+  ansible.builtin.command: "tmux kill-session -t {{ oc_mirror_tmux_session }}"
+  register: _kill
+  changed_when: _kill.rc == 0
+  failed_when: false
+  when: not oc_mirror_dry_run
+
+- name: Launch
+  ansible.builtin.command:
+    argv:
+      - tmux
+      - new-session
+      - -d
+      - -s
+      - "{{ oc_mirror_tmux_session }}"
+      - "bash {{ oc_mirror_run_script }} {{ _run_flag }}; exec bash"
+  vars:
+    _run_flag: >-
+      {{ '--check-only' if oc_mirror_check_only | bool
+         else ('--rehearse-only' if oc_mirror_rehearse_only | bool else '') }}
+  changed_when: true
+  when: not oc_mirror_dry_run
+
+- name: How to follow it
+  ansible.builtin.debug:
+    msg:
+      - "{{ 'DRY RUN — configs deployed, nothing started.' if oc_mirror_dry_run
+            else ('CHECK ONLY (Phase A, no archives): ' if oc_mirror_check_only | bool
+            else ('REHEARSE ONLY: ' if oc_mirror_rehearse_only | bool else 'Started: ')) ~ (isc_run | join(', ')) }}"
+      - "Attach:  ssh {{ vm_admin_user }}@{{ ansible_host }} -t tmux attach -t {{ oc_mirror_tmux_session }}"
+      - "Status:  ansible-playbook playbooks/status.yml"

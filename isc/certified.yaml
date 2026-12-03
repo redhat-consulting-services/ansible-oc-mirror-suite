@@ -1,0 +1,17 @@
+apiVersion: mirror.openshift.io/v2alpha1
+kind: ImageSetConfiguration
+mirror:
+  # --- Certified partner operators (certified-operator-index) ---
+  # Single filtered catalog → one CatalogSource. Do not split this index
+  # across ISCs: a second filter overwrites the mirrored catalog.
+  #
+  # No per-image platforms filter: oc-mirror 4.20 rejects the field (see
+  # oc_mirror_platforms_iscs in main.yml), so these mirror all architectures.
+  operators:
+    - catalog: registry.redhat.io/redhat/certified-operator-index:v4.20
+      packages:
+        # minVersion = the version clusters run (tools/cluster-versions.py),
+        # so the snapshot keeps it plus every step to the channel head.
+        - name: elasticsearch-eck-operator-certified
+          channels:
+            - name: stable

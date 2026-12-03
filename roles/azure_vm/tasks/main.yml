@@ -1,0 +1,105 @@
+---
+- name: Cloud provider must be azure
+  ansible.builtin.assert:
+    that: cloud_provider == 'azure'
+    fail_msg: "roles/azure_vm requires cloud_provider=azure (got {{ cloud_provider }})."
+    quiet: true
+
+- name: SSH source CIDR must be set
+  ansible.builtin.assert:
+    that: admin_source_cidr | default('') | length > 0
+    fail_msg: >-
+      admin_source_cidr is required (default 0.0.0.0/0 for third-party access,
+      or a /32 to lock SSH to one network).
+    quiet: true
+
+- name: Resource group
+  azure.azcollection.azure_rm_resourcegroup:
+    name: "{{ azure_resource_group }}"
+    location: "{{ azure_location }}"
+    tags: "{{ azure_tags }}"
+
+- name: Virtual network
+  azure.azcollection.azure_rm_virtualnetwork:
+    resource_group: "{{ azure_resource_group }}"
+    name: "{{ azure_vnet_name }}"
+    location: "{{ azure_location }}"
+    address_prefixes_cidr:
+      - "{{ azure_vnet_cidr }}"
+    tags: "{{ azure_tags }}"
+
+# purge_rules: the NSG is owned entirely by this role — a hand-added rule is
+# removed on the next run rather than silently persisting. SSH may be open to
+# the internet; host_base enforces key-only auth and fail2ban.
+- name: Network security group — SSH
+  azure.azcollection.azure_rm_securitygroup:
+    resource_group: "{{ azure_resource_group }}"
+    name: "{{ azure_nsg_name }}"
+    location: "{{ azure_location }}"
+    purge_rules: true
+    rules:
+      - name: allow-ssh
+        protocol: Tcp
+        destination_port_range: 22
+        source_address_prefix: "{{ admin_source_cidr }}"
+        access: Allow
+        priority: 100
+        direction: Inbound
+    tags: "{{ azure_tags }}"
+
+- name: Subnet
+  azure.azcollection.azure_rm_subnet:
+    resource_group: "{{ azure_resource_group }}"
+    virtual_network_name: "{{ azure_vnet_name }}"
+    name: "{{ azure_subnet_name }}"
+    address_prefix_cidr: "{{ azure_subnet_cidr }}"
+    security_group: "{{ azure_nsg_name }}"
+
+# Static: the address survives deallocation, so a stopped-to-save-cost host
+# comes back where you left it.
+- name: Public IP
+  azure.azcollection.azure_rm_publicipaddress:
+    resource_group: "{{ azure_resource_group }}"
+    name: "{{ vm_name }}-pip"
+    location: "{{ azure_location }}"
+    allocation_method: Static
+    sku: Standard
+    tags: "{{ azure_tags }}"
+
+- name: Network interface
+  azure.azcollection.azure_rm_networkinterface:
+    resource_group: "{{ azure_resource_group }}"
+    name: "{{ vm_name }}-nic"
+    location: "{{ azure_location }}"
+    virtual_network: "{{ azure_vnet_name }}"
+    subnet_name: "{{ azure_subnet_name }}"
+    security_group: "{{ azure_nsg_name }}"
+    ip_configurations:
+      - name: ipconfig1
+        public_ip_address_name: "{{ vm_name }}-pip"
+        primary: true
+    tags: "{{ azure_tags }}"
+
+- name: Virtual machine with data disk
+  azure.azcollection.azure_rm_virtualmachine:
+    resource_group: "{{ azure_resource_group }}"
+    name: "{{ vm_name }}"
+    location: "{{ azure_location }}"
+    vm_size: "{{ vm_size }}"
+    admin_username: "{{ vm_admin_user }}"
+    ssh_password_enabled: false
+    ssh_public_keys:
+      - path: "/home/{{ vm_admin_user }}/.ssh/authorized_keys"
+        key_data: "{{ lookup('file', vm_ssh_public_key_path | expanduser) }}"
+    network_interface_names:
+      - "{{ vm_name }}-nic"
+    image: "{{ vm_image }}"
+    os_disk_size_gb: "{{ vm_os_disk_gb }}"
+    os_disk_delete_option: Delete
+    managed_disk_type: Premium_LRS
+    data_disks:
+      - lun: "{{ data_disk_lun }}"
+        disk_size_gb: "{{ data_disk_size_gb }}"
+        managed_disk_type: "{{ data_disk_type }}"
+        delete_option: Delete
+    tags: "{{ azure_tags }}"

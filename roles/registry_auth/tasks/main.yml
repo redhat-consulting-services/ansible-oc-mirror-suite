@@ -1,0 +1,82 @@
+---
+# auth.json is built directly rather than via repeated `skopeo login`: the
+# result is deterministic, idempotent, and never depends on the order logins
+# happened to run in. Validity is checked separately below.
+
+- name: Pull secret must parse and contain auths
+  ansible.builtin.assert:
+    that:
+      - vault_rh_pull_secret is defined
+      - (vault_rh_pull_secret | from_json).auths is defined
+    fail_msg: "vault_rh_pull_secret is missing or not valid JSON with an 'auths' key. See vault.yml.example."
+    quiet: true
+  no_log: true
+
+# A YAML indent slip under vault_registry_credentials makes an entry a string;
+# item.username then fails opaquely. Catch that before building auth.json.
+- name: Registry credentials must be a list of maps
+  ansible.builtin.assert:
+    that:
+      - vault_registry_credentials | default([]) is sequence
+      - vault_registry_credentials | default([]) | select('string') | list | length == 0
+      - >-
+          vault_registry_credentials | default([])
+          | rejectattr('registry', 'defined') | list | length == 0
+      - >-
+          vault_registry_credentials | default([])
+          | rejectattr('username', 'defined') | list | length == 0
+      - >-
+          vault_registry_credentials | default([])
+          | rejectattr('password', 'defined') | list | length == 0
+    fail_msg: >-
+      vault_registry_credentials entries must each be a map with keys
+      registry, username, password (check YAML indentation in vault.yml).
+      Got types: {{ vault_registry_credentials | default([]) | map('type_debug') | list }}
+    quiet: true
+  no_log: true
+
+- name: Build external registry entries
+  ansible.builtin.set_fact:
+    _extra_auths: >-
+      {{ _extra_auths | default({}) | combine({
+           item.registry: {'auth': (item.username ~ ':' ~ item.password) | b64encode}
+         }) }}
+  loop: "{{ vault_registry_credentials | default([]) }}"
+  no_log: true
+
+# Written to the path oc-mirror and podman read by default, and also passed
+# explicitly with --authfile everywhere, so a stray interactive `podman login`
+# writing to $XDG_RUNTIME_DIR cannot shadow it.
+- name: Write auth.json
+  ansible.builtin.copy:
+    dest: "{{ admin_home }}/.config/containers/auth.json"
+    content: >-
+      {{ {'auths': (vault_rh_pull_secret | from_json).auths
+                   | combine(_extra_auths | default({}))} | to_nice_json }}
+    owner: "{{ vm_admin_user }}"
+    group: "{{ vm_admin_user }}"
+    mode: "0600"
+  no_log: true
+
+- name: Verify each authenticated registry answers
+  ansible.builtin.command:
+    argv:
+      - skopeo
+      - inspect
+      - --no-tags
+      - --override-os=linux
+      - --override-arch=amd64
+      - "--authfile={{ admin_home }}/.config/containers/auth.json"
+      - "docker://{{ item }}"
+  loop: "{{ registry_test_images }}"
+  register: _reg_check
+  changed_when: false
+  failed_when: false
+
+- name: Every registry must authenticate before a run can start
+  ansible.builtin.assert:
+    that: _reg_check.results | rejectattr('rc', 'equalto', 0) | list | length == 0
+    fail_msg: >-
+      Credential or entitlement failure:
+      {{ _reg_check.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | join(', ') }}
+    success_msg: "All {{ registry_test_images | length }} registries authenticated."

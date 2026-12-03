@@ -1,0 +1,171 @@
+---
+# Provision a RHEL mirror host in AWS: VPC, public subnet, SG, key pair,
+# EC2 + root/data EBS, Elastic IP. Idempotent via Name / stack tags.
+
+- name: Cloud provider must be aws
+  ansible.builtin.assert:
+    that: cloud_provider == 'aws'
+    fail_msg: "roles/aws_vm requires cloud_provider=aws (got {{ cloud_provider }})."
+    quiet: true
+
+- name: SSH source CIDR must be set
+  ansible.builtin.assert:
+    that: admin_source_cidr | default('') | length > 0
+    fail_msg: >-
+      admin_source_cidr is required (default 0.0.0.0/0 for third-party access,
+      or a /32 to lock SSH to one network).
+    quiet: true
+
+- name: Availability zones in {{ aws_region }}
+  amazon.aws.aws_az_info:
+    region: "{{ aws_region }}"
+  register: _aws_azs
+
+- name: Pick the first available AZ
+  ansible.builtin.set_fact:
+    _aws_az: "{{ (_aws_azs.availability_zones | map(attribute='zone_name') | list | first) }}"
+
+- name: VPC
+  amazon.aws.ec2_vpc_net:
+    region: "{{ aws_region }}"
+    name: "{{ aws_stack_name }}-vpc"
+    cidr_block: "{{ aws_vpc_cidr }}"
+    dns_support: true
+    dns_hostnames: true
+    tags: "{{ aws_tags | combine({'Name': aws_stack_name ~ '-vpc', 'ocp-mirror-stack': aws_stack_name}) }}"
+  register: _aws_vpc
+
+- name: Internet gateway
+  amazon.aws.ec2_vpc_igw:
+    region: "{{ aws_region }}"
+    vpc_id: "{{ _aws_vpc.vpc.id }}"
+    state: present
+    tags: "{{ aws_tags | combine({'Name': aws_stack_name ~ '-igw', 'ocp-mirror-stack': aws_stack_name}) }}"
+  register: _aws_igw
+
+- name: Public subnet
+  amazon.aws.ec2_vpc_subnet:
+    region: "{{ aws_region }}"
+    vpc_id: "{{ _aws_vpc.vpc.id }}"
+    cidr: "{{ aws_subnet_cidr }}"
+    az: "{{ _aws_az }}"
+    map_public: true
+    tags: "{{ aws_tags | combine({'Name': aws_stack_name ~ '-subnet', 'ocp-mirror-stack': aws_stack_name}) }}"
+  register: _aws_subnet
+
+- name: Public route table (0.0.0.0/0 → IGW)
+  amazon.aws.ec2_vpc_route_table:
+    region: "{{ aws_region }}"
+    vpc_id: "{{ _aws_vpc.vpc.id }}"
+    tags: "{{ aws_tags | combine({'Name': aws_stack_name ~ '-rtb', 'ocp-mirror-stack': aws_stack_name}) }}"
+    subnets:
+      - "{{ _aws_subnet.subnet.id }}"
+    routes:
+      - dest: 0.0.0.0/0
+        gateway_id: "{{ _aws_igw.gateway_id }}"
+  register: _aws_rtb
+
+# purge_rules: the SG is owned entirely by this role. SSH may be open to the
+# internet; host_base enforces key-only auth and fail2ban.
+- name: Security group — SSH
+  amazon.aws.ec2_security_group:
+    region: "{{ aws_region }}"
+    name: "{{ aws_stack_name }}-ssh"
+    description: "oc-mirror SSH ({{ aws_stack_name }})"
+    vpc_id: "{{ _aws_vpc.vpc.id }}"
+    purge_rules: true
+    rules:
+      - proto: tcp
+        ports:
+          - 22
+        cidr_ip: "{{ admin_source_cidr }}"
+        rule_desc: allow-ssh
+    tags: "{{ aws_tags | combine({'Name': aws_stack_name ~ '-ssh', 'ocp-mirror-stack': aws_stack_name}) }}"
+  register: _aws_sg
+
+- name: EC2 key pair from local public key
+  amazon.aws.ec2_key:
+    region: "{{ aws_region }}"
+    name: "{{ vm_name }}"
+    key_material: "{{ lookup('file', vm_ssh_public_key_path | expanduser) }}"
+  register: _aws_key
+
+- name: Latest RHEL 9 AMI
+  amazon.aws.ec2_ami_info:
+    region: "{{ aws_region }}"
+    owners: "{{ aws_ami_owners }}"
+    filters:
+      name: "{{ aws_ami_name_pattern }}"
+      architecture: x86_64
+      root-device-type: ebs
+      virtualization-type: hvm
+      state: available
+  register: _aws_amis
+
+- name: AMI must be found
+  ansible.builtin.assert:
+    that: (_aws_amis.images | default([]) | length) > 0
+    fail_msg: >-
+      No AMI matched owners={{ aws_ami_owners }} name={{ aws_ami_name_pattern }}
+      in {{ aws_region }}. Adjust aws_ami_* in inventory.
+    quiet: true
+
+- name: Select newest AMI
+  ansible.builtin.set_fact:
+    _aws_ami_id: >-
+      {{ (_aws_amis.images | sort(attribute='creation_date') | last).image_id }}
+
+# Elastic IP: look up by Name tag so re-runs reuse the same address (Azure
+# static PIP equivalent — survives stop/start).
+- name: Find existing Elastic IP
+  amazon.aws.ec2_eip_info:
+    region: "{{ aws_region }}"
+    filters:
+      "tag:Name": "{{ vm_name }}-eip"
+  register: _aws_eip_info
+
+- name: Elastic IP
+  amazon.aws.ec2_eip:
+    region: "{{ aws_region }}"
+    in_vpc: true
+    public_ip: "{{ (_aws_eip_info.addresses | default([]) | map(attribute='public_ip') | list | first) | default(omit) }}"
+    tags: "{{ aws_tags | combine({'Name': vm_name ~ '-eip', 'ocp-mirror-stack': aws_stack_name}) }}"
+    state: present
+  register: _aws_eip
+
+- name: EC2 instance with root + data volume
+  amazon.aws.ec2_instance:
+    region: "{{ aws_region }}"
+    name: "{{ vm_name }}"
+    image_id: "{{ _aws_ami_id }}"
+    instance_type: "{{ aws_instance_type }}"
+    key_name: "{{ vm_name }}"
+    vpc_subnet_id: "{{ _aws_subnet.subnet.id }}"
+    security_groups:
+      - "{{ _aws_sg.group_id }}"
+    network:
+      assign_public_ip: false
+    volumes:
+      - device_name: /dev/sda1
+        ebs:
+          volume_size: "{{ aws_root_volume_gb }}"
+          volume_type: "{{ aws_data_volume_type }}"
+          delete_on_termination: true
+      - device_name: /dev/sdf
+        ebs:
+          volume_size: "{{ data_disk_size_gb }}"
+          volume_type: "{{ aws_data_volume_type }}"
+          delete_on_termination: true
+    tags: "{{ aws_tags | combine({'Name': vm_name, 'ocp-mirror-stack': aws_stack_name}) }}"
+    wait: true
+    state: present
+  register: _aws_instance
+
+- name: Associate Elastic IP with the instance
+  amazon.aws.ec2_eip:
+    region: "{{ aws_region }}"
+    in_vpc: true
+    device_id: "{{ _aws_instance.instances[0].instance_id }}"
+    public_ip: "{{ _aws_eip.public_ip }}"
+    state: present
+  register: _aws_eip_assoc

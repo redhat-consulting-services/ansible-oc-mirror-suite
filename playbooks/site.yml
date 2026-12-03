@@ -1,0 +1,10 @@
+---
+# Full build: provision → configure → start the selected run.
+- name: Provision
+  ansible.builtin.import_playbook: provision.yml
+
+- name: Configure
+  ansible.builtin.import_playbook: configure.yml
+
+- name: Mirror
+  ansible.builtin.import_playbook: mirror.yml

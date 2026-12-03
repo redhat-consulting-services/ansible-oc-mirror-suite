@@ -1,0 +1,99 @@
+---
+# Tarballs land under the oc-mirror tree so they travel across the air gap with
+# the archives — the disconnected side needs the same oc-mirror and installer.
+# get_url stages to $TMPDIR before the dest write — keep that on /mirror so
+# multi-hundred-MB clients do not fill the tiny root/tmp LVs.
+- name: Versioned download directory
+  ansible.builtin.file:
+    path: "{{ mirror_root }}/oc-mirror/tools/{{ ocp_version }}"
+    state: directory
+    owner: "{{ vm_admin_user }}"
+    group: "{{ mirror_group }}"
+    mode: "2775"
+
+- name: Download clients, verified against sha256sum.txt
+  ansible.builtin.get_url:
+    url: "{{ item.url | default(ocp_clients_base_url ~ '/' ~ item.file) }}"
+    dest: "{{ mirror_root }}/oc-mirror/tools/{{ ocp_version }}/{{ item.file }}"
+    checksum: "{{ item.checksum | default('sha256:' ~ ocp_clients_base_url ~ '/sha256sum.txt') }}"
+    owner: "{{ vm_admin_user }}"
+    group: "{{ mirror_group }}"
+    mode: "0664"
+  environment:
+    TMPDIR: "{{ mirror_tmpdir }}"
+  loop: "{{ ocp_client_tarballs }}"
+  loop_control:
+    label: "{{ item.file }}"
+
+- name: Install directory for this version
+  ansible.builtin.file:
+    path: "{{ ocp_tools_install_dir }}"
+    state: directory
+    owner: "{{ vm_admin_user }}"
+    group: "{{ mirror_group }}"
+    mode: "2775"
+
+# No `creates`: a partial prior extract can leave one binary and skip the rest.
+- name: Extract
+  ansible.builtin.unarchive:
+    src: "{{ mirror_root }}/oc-mirror/tools/{{ ocp_version }}/{{ item.file }}"
+    dest: "{{ ocp_tools_install_dir }}"
+    remote_src: true
+  environment:
+    TMPDIR: "{{ mirror_tmpdir }}"
+  loop: "{{ ocp_client_tarballs }}"
+  loop_control:
+    label: "{{ item.file }}"
+
+# oc-mirror ships without the execute bit.
+- name: Binaries executable
+  ansible.builtin.file:
+    path: "{{ ocp_tools_install_dir }}/{{ item }}"
+    mode: "0755"
+  loop: "{{ ocp_client_tarballs | map(attribute='binaries') | flatten }}"
+
+# Symlinks rather than copies: changing ocp_version and re-running switches the
+# active tools, and the previous version stays on disk for comparison.
+# Absolute paths below — sudo secure_path often omits /usr/local/bin.
+- name: Activate on PATH
+  ansible.builtin.file:
+    src: "{{ ocp_tools_install_dir }}/{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    state: link
+    force: true
+  loop: "{{ ocp_client_tarballs | map(attribute='binaries') | flatten }}"
+
+- name: Binaries must exist after extract
+  ansible.builtin.stat:
+    path: "{{ ocp_tools_install_dir }}/{{ item }}"
+  loop: "{{ ocp_client_tarballs | map(attribute='binaries') | flatten }}"
+  register: _ocp_bins
+
+- name: Fail if any client binary is missing
+  ansible.builtin.assert:
+    that: _ocp_bins.results | map(attribute='stat.exists') | min
+    fail_msg: >-
+      Missing under {{ ocp_tools_install_dir }}:
+      {{ _ocp_bins.results | rejectattr('stat.exists') | map(attribute='item') | list }}
+    quiet: true
+
+- name: Report installed versions
+  ansible.builtin.command:
+    argv: "{{ item }}"
+  loop:
+    - ["{{ ocp_tools_install_dir }}/oc", "version", "--client"]
+    - ["{{ ocp_tools_install_dir }}/openshift-install", "version"]
+    - ["{{ ocp_tools_install_dir }}/openshift-install-fips", "version"]
+    - ["{{ ocp_tools_install_dir }}/oc-mirror", "version"]
+  register: _versions
+  changed_when: false
+  failed_when: false
+
+- name: Versions
+  ansible.builtin.debug:
+    msg: >-
+      {{ _versions.results
+         | map(attribute='stdout_lines')
+         | map('default', ['(no version output)'], true)
+         | map('first')
+         | list }}

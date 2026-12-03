@@ -1,0 +1,6 @@
+inventory/group_vars/all/vault.yml
+*.retry
+__pycache__/
+.DS_Store
+.*.swp
+*.swp

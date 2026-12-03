@@ -1,0 +1,23 @@
+{# Deploy-time ISC: archiveSize + optional default platforms (linux/amd64).
+   Source files under isc/ keep comments; the host copy is regenerated YAML.
+   Platforms injection is limited to oc_mirror_platforms_iscs — some RH
+   related images (e.g. rhoai/odh-vllm-cpu) have no amd64 and hard-fail. #}
+{%- set doc = lookup('ansible.builtin.file', isc_source_dir ~ '/' ~ isc_sources[isc_name].src) | from_yaml -%}
+{%- if oc_mirror_archive_size_gb | int > 0 -%}
+{%-   set _ = doc.update({'archiveSize': oc_mirror_archive_size_gb | int}) -%}
+{%- endif -%}
+{%- set platforms = (oc_mirror_default_platforms | default([]))
+      if (isc_name in (oc_mirror_platforms_iscs | default([]))) else [] -%}
+{%- if platforms | length > 0 -%}
+{%-   for op in doc.mirror.get('operators', []) -%}
+{%-     if not op.get('platforms') -%}
+{%-       set _ = op.update({'platforms': platforms}) -%}
+{%-     endif -%}
+{%-   endfor -%}
+{%-   for img in doc.mirror.get('additionalImages', []) -%}
+{%-     if not img.get('platforms') -%}
+{%-       set _ = img.update({'platforms': platforms}) -%}
+{%-     endif -%}
+{%-   endfor -%}
+{%- endif -%}
+{{ doc | to_nice_yaml(indent=2, sort_keys=False) }}

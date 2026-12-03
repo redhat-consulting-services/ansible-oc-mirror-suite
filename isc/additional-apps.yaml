@@ -1,0 +1,15 @@
+apiVersion: mirror.openshift.io/v2alpha1
+kind: ImageSetConfiguration
+mirror:
+  # Application images from public registries (Docker Hub, GHCR, Quay).
+  # Pin versions: a moving tag here changes what clusters run on the next
+  # snapshot without anyone deciding to.
+  #
+  # Docker Hub: put credentials in vault_registry_credentials, or anonymous
+  # pull limits stop the run partway. Add docker.io to
+  # oc_mirror_image_check_skip_registries if preflight uses up the budget.
+  additionalImages:
+    - name: docker.io/library/nginx:1.27
+    - name: docker.io/library/postgres:16
+    - name: ghcr.io/external-secrets/external-secrets:v0.10.4
+    - name: quay.io/prometheus/node-exporter:v1.8.2

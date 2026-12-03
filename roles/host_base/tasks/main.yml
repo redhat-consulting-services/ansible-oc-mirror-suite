@@ -1,0 +1,309 @@
+---
+# ---- Data disk ---------------------------------------------------------------
+# Never use /dev/sdX /dev/nvmeXn1 by guess — enumeration order is not stable
+# and formatting the wrong device is unrecoverable.
+#
+# Azure: stable LUN symlinks (data_disk_device_paths).
+# AWS:   largest non-root disk via lsblk (Nitro renames /dev/sdf → nvme*).
+
+- name: Locate the data disk by configured paths
+  when: (data_disk_device_paths | default([]) | length) > 0
+  block:
+    - name: Stat candidate data-disk paths
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ data_disk_device_paths }}"
+      register: _disk_paths
+
+    - name: Resolve the data disk device (path list)
+      ansible.builtin.set_fact:
+        data_disk_dev: >-
+          {{ _disk_paths.results
+             | selectattr('stat.exists')
+             | map(attribute='item')
+             | first | default('') }}
+
+- name: Locate the data disk via lsblk (AWS / empty path list)
+  when:
+    - (data_disk_device_paths | default([]) | length) == 0
+    - cloud_provider | default('') == 'aws'
+  block:
+    - name: Pick largest non-root disk
+      ansible.builtin.shell: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import json, subprocess, sys
+
+        data = json.loads(
+            subprocess.check_output(
+                ["lsblk", "-Jb", "-o", "NAME,TYPE,SIZE,MOUNTPOINT"]
+            )
+        )
+
+        def walk(nodes, parent_disk=None, root_disks=None, disks=None):
+            root_disks = root_disks if root_disks is not None else set()
+            disks = disks if disks is not None else []
+            for n in nodes or []:
+                ntype = n.get("type")
+                name = n.get("name")
+                if ntype == "disk":
+                    disks.append(n)
+                    parent = name
+                else:
+                    parent = parent_disk
+                if n.get("mountpoint") == "/" and parent:
+                    root_disks.add(parent)
+                walk(n.get("children"), parent, root_disks, disks)
+            return disks, root_disks
+
+        disks, root_disks = walk(data.get("blockdevices"))
+        candidates = [d for d in disks if d["name"] not in root_disks]
+        if not candidates:
+            sys.stderr.write("no non-root disk found\n")
+            sys.exit(1)
+        best = max(candidates, key=lambda d: int(d.get("size") or 0))
+        print("/dev/" + best["name"])
+        PY
+      args:
+        executable: /bin/bash
+      register: _aws_disk
+      changed_when: false
+
+    - name: Resolve the data disk device (lsblk)
+      ansible.builtin.set_fact:
+        data_disk_dev: "{{ _aws_disk.stdout | trim }}"
+
+- name: Data disk must be present
+  ansible.builtin.assert:
+    that: (data_disk_dev | default('') | length) > 0
+    fail_msg: >-
+      Could not locate the data disk
+      (cloud_provider={{ cloud_provider | default('?') }},
+      paths={{ data_disk_device_paths | default([]) }}).
+    quiet: true
+
+# No-op if a filesystem already exists: a re-run never reformats.
+- name: XFS on the data disk
+  community.general.filesystem:
+    fstype: xfs
+    dev: "{{ data_disk_dev }}"
+
+- name: Read the filesystem UUID
+  ansible.builtin.command: "blkid -s UUID -o value {{ data_disk_dev }}"
+  register: _data_uuid
+  changed_when: false
+
+# nofail: a detached disk must not block boot and cost you SSH access.
+- name: Mount {{ mirror_root }}
+  ansible.posix.mount:
+    path: "{{ mirror_root }}"
+    src: "UUID={{ _data_uuid.stdout }}"
+    fstype: xfs
+    opts: defaults,nofail
+    state: mounted
+
+# Large writers (oc-mirror, get_url) use this; create early so later roles can
+# point TMPDIR here. Ansible module remote_tmp stays on the OS /tmp LV.
+- name: Data-disk temp {{ mirror_tmpdir }}
+  ansible.builtin.file:
+    path: "{{ mirror_tmpdir }}"
+    state: directory
+    mode: "1777"
+
+# ---- Packages ----------------------------------------------------------------
+- name: Tooling
+  ansible.builtin.dnf:
+    name:
+      - podman
+      - skopeo
+      - jq
+      - tmux
+      - fuse-overlayfs
+      - python3-pyyaml
+      - tar
+      - rsync
+      - acl
+      - util-linux      # flock
+    state: present
+
+# ---- Shared group + download user --------------------------------------------
+# fileservice owns /mirror/oc-mirror (setgid). azureuser runs oc-mirror; download
+# is the SSH account partners use to pull archives (keys from vault).
+- name: Shared group {{ mirror_group }}
+  ansible.builtin.group:
+    name: "{{ mirror_group }}"
+    system: false
+
+- name: Admin user in {{ mirror_group }}
+  ansible.builtin.user:
+    name: "{{ vm_admin_user }}"
+    groups: "{{ mirror_group }}"
+    append: true
+
+- name: Download user for third-party archive access
+  ansible.builtin.user:
+    name: "{{ download_user }}"
+    group: "{{ mirror_group }}"
+    groups: "{{ mirror_group }}"
+    append: true
+    create_home: true
+    shell: /bin/bash
+    comment: "Shared oc-mirror archive download account"
+    password_lock: true
+
+- name: Shared directories (setgid, group-writable)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ vm_admin_user }}"
+    group: "{{ mirror_group }}"
+    mode: "2775"
+  loop:
+    - "{{ mirror_root }}"
+    - "{{ mirror_root }}/oc-mirror"
+    - "{{ mirror_root }}/oc-mirror/logs"
+    - "{{ mirror_root }}/oc-mirror/tools"
+    - "{{ oc_mirror_cache_dir }}"
+
+# Reconcile an existing tree after group rename or first enable of download.
+# Do not recurse mode via the file module — that would turn files into 2775.
+- name: Group-own existing oc-mirror tree
+  ansible.builtin.command:
+    argv:
+      - chgrp
+      - -R
+      - "{{ mirror_group }}"
+      - "{{ mirror_root }}/oc-mirror"
+  register: _chgrp
+  changed_when: _chgrp.rc == 0
+  failed_when: _chgrp.rc not in [0]
+
+- name: setgid + group-writable on oc-mirror directories
+  ansible.builtin.command:
+    argv:
+      - find
+      - "{{ mirror_root }}/oc-mirror"
+      - -type
+      - d
+      - -exec
+      - chmod
+      - "2775"
+      - "{}"
+      - +
+  changed_when: true
+
+- name: Group-readable/writable on oc-mirror files
+  ansible.builtin.command:
+    argv:
+      - find
+      - "{{ mirror_root }}/oc-mirror"
+      - -type
+      - f
+      - -exec
+      - chmod
+      - "g+rw"
+      - "{}"
+      - +
+  changed_when: true
+
+# setgid → new inodes inherit group {{ mirror_group }}.
+# Default ACL helps, but POSIX ACL *mask* still follows create mode — a 0600
+# file from oc-mirror blanks group access. run-mirror.sh uses umask 022 (what
+# oc-mirror requires) and reconciles perms after each ISC so download can
+# read working-dir/.
+# -R so every existing workspace directory (redhat/, platform/, …) carries both.
+- name: Access ACL on shared trees
+  ansible.builtin.command:
+    argv:
+      - setfacl
+      - -R
+      - -m
+      - "g:{{ mirror_group }}:rwX"
+      - "{{ item }}"
+  loop:
+    - "{{ mirror_root }}/oc-mirror"
+    - "{{ oc_mirror_cache_dir }}"
+  changed_when: true
+
+- name: Default ACL on shared trees (facl -d — inherit on create)
+  ansible.builtin.command:
+    argv:
+      - setfacl
+      - -R
+      - -d
+      - -m
+      - "g:{{ mirror_group }}:rwX"
+      - "{{ item }}"
+  loop:
+    - "{{ mirror_root }}/oc-mirror"
+    - "{{ oc_mirror_cache_dir }}"
+  changed_when: true
+
+# Users must exist before AllowUsers / authorized_keys.
+- name: Host hardening (SSH key-only + fail2ban)
+  ansible.builtin.include_tasks: harden.yml
+
+# ---- The three large-volume redirects ----------------------------------------
+- name: Private per-user directories on the data disk
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ vm_admin_user }}"
+    group: "{{ vm_admin_user }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ podman_storage_dir }}", mode: "0700" }
+    - { path: "{{ admin_home }}/.config/containers", mode: "0700" }
+
+- name: Shared TMPDIR on the data disk
+  ansible.builtin.file:
+    path: "{{ mirror_tmpdir }}"
+    state: directory
+    mode: "1777"
+
+- name: TMPDIR for every login shell
+  ansible.builtin.copy:
+    dest: /etc/profile.d/mirror-tmpdir.sh
+    mode: "0644"
+    content: |
+      # Catalog extraction and oc-mirror v1 write to $TMPDIR; /tmp is far too small.
+      export TMPDIR={{ mirror_tmpdir }}
+
+- name: Rootless podman storage on the data disk
+  ansible.builtin.template:
+    src: storage.conf.j2
+    dest: "{{ admin_home }}/.config/containers/storage.conf"
+    owner: "{{ vm_admin_user }}"
+    group: "{{ vm_admin_user }}"
+    mode: "0644"
+
+- name: Containers signature policy — user (rootless podman)
+  ansible.builtin.copy:
+    src: policy.json
+    dest: "{{ admin_home }}/.config/containers/policy.json"
+    owner: "{{ vm_admin_user }}"
+    group: "{{ vm_admin_user }}"
+    mode: "0644"
+
+- name: Containers signature policy — system
+  ansible.builtin.copy:
+    src: policy.json
+    dest: /etc/containers/policy.json
+    mode: "0644"
+
+# oc-mirror (containers/image) looks here for sigstore attachment behaviour.
+- name: registries.d directory for {{ vm_admin_user }}
+  ansible.builtin.file:
+    path: "{{ admin_home }}/.config/containers/registries.d"
+    state: directory
+    owner: "{{ vm_admin_user }}"
+    group: "{{ vm_admin_user }}"
+    mode: "0700"
+
+- name: Disable missing sigstore attachments on registry.connect.redhat.com
+  ansible.builtin.copy:
+    src: registries.d-registry.connect.redhat.com.yaml
+    dest: "{{ admin_home }}/.config/containers/registries.d/registry.connect.redhat.com.yaml"
+    owner: "{{ vm_admin_user }}"
+    group: "{{ vm_admin_user }}"
+    mode: "0644"
