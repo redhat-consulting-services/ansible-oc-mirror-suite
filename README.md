@@ -847,3 +847,8 @@ ansible-playbook playbooks/destroy.yml \
   tarball (not `latest`) and shipped across the gap; `d2m-push.sh` uses it.
 - **Stable public address.** Azure static PIP / AWS Elastic IP survive
   stop/start — reclaim cost between runs and keep the same SSH target.
+
+## License
+
+Copyright 2026 Red Hat Consulting Services. Licensed under the Apache License 2.0;
+see [LICENSE](LICENSE) and [NOTICE](NOTICE).
